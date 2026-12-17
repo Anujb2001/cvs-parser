@@ -1,50 +1,111 @@
 import React, { useState } from 'react';
-import { Upload, FileText, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
+import { Upload, FileText, CheckCircle2, AlertCircle, Loader2, X } from 'lucide-react';
 import { uploadTelecomFile } from '../services/api';
 import { OperatorType, FileCategory } from '../types/forensic';
 
 interface Props {
   currentCaseId: string;
-  onUploadSuccess: (rows: number, filename: string) => void;
+  onUploadSuccess: (rows: number, filenames: string[]) => void;
 }
+
+type FileStatus =
+  | { state: 'uploading' }
+  | { state: 'done'; rows: number }
+  | { state: 'error'; error: string };
+
+const ACCEPTED_EXTENSIONS = /\.(csv|xlsx|txt)$/i;
+const fileKey = (f: File) => `${f.name}:${f.size}:${f.lastModified}`;
 
 export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSuccess }) => {
   const [operator, setOperator] = useState<OperatorType>('AIRTEL');
   const [fileType, setFileType] = useState<FileCategory>('CDR');
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [fileStatus, setFileStatus] = useState<Record<string, FileStatus>>({});
   const [uploading, setUploading] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [dragActive, setDragActive] = useState<boolean>(false);
+
+  const addFiles = (incoming: FileList | null) => {
+    if (!incoming || incoming.length === 0) return;
+    const accepted = Array.from(incoming).filter((f) => ACCEPTED_EXTENSIONS.test(f.name));
+    setSelectedFiles((prev) => {
+      const seen = new Set(prev.map(fileKey));
+      return [...prev, ...accepted.filter((f) => !seen.has(fileKey(f)))];
+    });
+    setFileStatus({});
+    setStatusMessage(
+      accepted.length < incoming.length
+        ? { type: 'error', text: 'Some files were skipped: only .csv, .xlsx and .txt are supported.' }
+        : null
+    );
+  };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      setSelectedFile(e.target.files[0]);
-      setStatusMessage(null);
-    }
+    addFiles(e.target.files);
+    e.target.value = ''; // allow re-selecting the same file after removing it
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragActive(false);
+    if (!uploading) addFiles(e.dataTransfer.files);
+  };
+
+  const removeFile = (key: string) => {
+    setSelectedFiles((prev) => prev.filter((f) => fileKey(f) !== key));
   };
 
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedFile) {
-      setStatusMessage({ type: 'error', text: 'Please select a CDR, IPDR, or IPDump file first.' });
+    if (selectedFiles.length === 0) {
+      setStatusMessage({ type: 'error', text: 'Please select at least one CDR, IPDR, or IPDump file first.' });
       return;
     }
 
     setUploading(true);
     setStatusMessage(null);
+    setFileStatus({});
 
-    try {
-      const res = await uploadTelecomFile(currentCaseId, fileType, operator, selectedFile);
+    // One request per file: keeps large dumps independent and gives per-file progress.
+    let totalRows = 0;
+    const succeeded: File[] = [];
+    for (const file of selectedFiles) {
+      const key = fileKey(file);
+      setFileStatus((prev) => ({ ...prev, [key]: { state: 'uploading' } }));
+      try {
+        const res = await uploadTelecomFile(currentCaseId, fileType, operator, [file]);
+        totalRows += res.rows_ingested;
+        succeeded.push(file);
+        setFileStatus((prev) => ({ ...prev, [key]: { state: 'done', rows: res.rows_ingested } }));
+      } catch (err: any) {
+        setFileStatus((prev) => ({
+          ...prev,
+          [key]: { state: 'error', error: err.message || 'Error uploading file.' },
+        }));
+      }
+    }
+
+    const failedCount = selectedFiles.length - succeeded.length;
+    if (failedCount === 0) {
       setStatusMessage({
         type: 'success',
-        text: `Successfully ingested ${res.rows_ingested.toLocaleString()} records into ClickHouse!`,
+        text: `Successfully ingested ${totalRows.toLocaleString()} records from ${succeeded.length} file(s) into ClickHouse!`,
       });
-      onUploadSuccess(res.rows_ingested, res.filename);
-      setSelectedFile(null);
-    } catch (err: any) {
-      setStatusMessage({ type: 'error', text: err.message || 'Error uploading file.' });
-    } finally {
-      setUploading(false);
+      setSelectedFiles([]);
+      setFileStatus({});
+      onUploadSuccess(totalRows, succeeded.map((f) => f.name));
+    } else {
+      // Keep only the failed files so they can be fixed or retried.
+      const succeededKeys = new Set(succeeded.map(fileKey));
+      setSelectedFiles((prev) => prev.filter((f) => !succeededKeys.has(fileKey(f))));
+      setStatusMessage({
+        type: 'error',
+        text: `${failedCount} of ${selectedFiles.length} file(s) failed. ${
+          succeeded.length > 0 ? `${totalRows.toLocaleString()} records ingested from the rest.` : ''
+        }`,
+      });
     }
+    setUploading(false);
   };
 
   return (
@@ -107,24 +168,76 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
         {/* Dropzone File Upload Input */}
         <div>
           <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
-            3. Select File (.csv, .xlsx, .txt)
+            3. Select Files (.csv, .xlsx, .txt)
           </label>
-          <div className="border-2 border-dashed border-slate-700 hover:border-blue-500 rounded-xl p-6 text-center bg-slate-950 transition-colors">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={handleDrop}
+            className={`border-2 border-dashed rounded-xl p-6 text-center bg-slate-950 transition-colors ${
+              dragActive ? 'border-blue-500' : 'border-slate-700 hover:border-blue-500'
+            }`}
+          >
             <input
               type="file"
               id="file-input"
               accept=".csv,.xlsx,.txt"
+              multiple
+              disabled={uploading}
               onChange={handleFileChange}
               className="hidden"
             />
             <label htmlFor="file-input" className="cursor-pointer flex flex-col items-center justify-center space-y-2">
               <FileText className="w-10 h-10 text-slate-500" />
               <span className="text-sm text-slate-300 font-medium">
-                {selectedFile ? selectedFile.name : 'Click to browse or drop file here'}
+                {selectedFiles.length > 0
+                  ? `${selectedFiles.length} file(s) selected — click to add more`
+                  : 'Click to browse or drop files here'}
               </span>
-              <span className="text-xs text-slate-500">Supports Airtel, Jio, VI exports up to 2GB</span>
+              <span className="text-xs text-slate-500">Select multiple Airtel, Jio, VI exports, up to 2GB each</span>
             </label>
           </div>
+
+          {selectedFiles.length > 0 && (
+            <ul className="mt-3 max-h-48 overflow-y-auto divide-y divide-slate-800 border border-slate-800 rounded-lg">
+              {selectedFiles.map((f) => {
+                const key = fileKey(f);
+                const st = fileStatus[key];
+                return (
+                  <li key={key} className="flex items-center justify-between px-3 py-2 text-sm">
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-slate-200">{f.name}</p>
+                      <p className="text-xs text-slate-500">
+                        {(f.size / (1024 * 1024)).toFixed(2)} MB
+                        {st?.state === 'done' && (
+                          <span className="text-emerald-400"> · {st.rows.toLocaleString()} rows</span>
+                        )}
+                        {st?.state === 'error' && <span className="text-rose-400"> · {st.error}</span>}
+                      </p>
+                    </div>
+                    <div className="ml-3 flex-shrink-0 flex items-center space-x-2">
+                      {st?.state === 'uploading' && <Loader2 className="w-4 h-4 animate-spin text-blue-400" />}
+                      {st?.state === 'done' && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
+                      {st?.state === 'error' && <AlertCircle className="w-4 h-4 text-rose-400" />}
+                      {(!st || st.state === 'error') && !uploading && (
+                        <button
+                          type="button"
+                          onClick={() => removeFile(key)}
+                          className="text-slate-500 hover:text-rose-400"
+                          aria-label={`Remove ${f.name}`}
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </div>
 
         {/* Status Alerts */}
@@ -148,18 +261,24 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
         {/* Submit Button */}
         <button
           type="submit"
-          disabled={uploading || !selectedFile}
+          disabled={uploading || selectedFiles.length === 0}
           className="w-full py-3 px-4 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-600 text-white font-semibold rounded-lg shadow-lg flex items-center justify-center space-x-2 transition-all"
         >
           {uploading ? (
             <>
               <Loader2 className="w-5 h-5 animate-spin" />
-              <span>Parsing & Streaming into ClickHouse...</span>
+              <span>
+                Parsing & Streaming into ClickHouse (
+                {Object.values(fileStatus).filter((s) => s.state !== 'uploading').length + 1}/{selectedFiles.length})...
+              </span>
             </>
           ) : (
             <>
               <Upload className="w-5 h-5" />
-              <span>Ingest {operator} {fileType} Log File</span>
+              <span>
+                Ingest {selectedFiles.length > 1 ? `${selectedFiles.length} ` : ''}
+                {operator} {fileType} Log File{selectedFiles.length > 1 ? 's' : ''}
+              </span>
             </>
           )}
         </button>

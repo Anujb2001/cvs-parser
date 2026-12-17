@@ -3,6 +3,7 @@ import ipaddress
 import os
 import tempfile
 from datetime import datetime
+from typing import List, Optional
 
 from app.api.parse_input_file import (
     parse_cdr_to_dataset,
@@ -74,28 +75,79 @@ def map_call_type_enum(val) -> int:
     return 1
 
 
+SUPPORTED_FILE_TYPES = ["CDR", "IPDR", "GPRS"]
+
+
 @router.post("/upload")
 async def upload_telecom_dump(
     case_id: str = Form(...),
     file_type: str = Form(...),  # Expected: 'CDR', 'IPDR', 'GPRS'
     operator: str = Form("UNKNOWN"),
-    file: UploadFile = File(...),
+    files: Optional[List[UploadFile]] = File(None),
+    file: Optional[UploadFile] = File(None),  # legacy single-file field
 ):
-    contents = await file.read()
-    if not contents:
-        raise HTTPException(
-            status_code=400, detail="Uploaded file is empty."
-        )
+    """Ingest one or more files of the same type/operator into ClickHouse.
 
+    Each file is parsed and inserted independently, so a bad file does not
+    block the others. Per-file results are returned in ``files``.
+    """
     ft_upper = file_type.upper().strip()
-    if ft_upper not in ["CDR", "IPDR", "GPRS"]:
+    if ft_upper not in SUPPORTED_FILE_TYPES:
         raise HTTPException(
             status_code=400,
             detail="Invalid file_type provided. Supported types: 'CDR', 'IPDR', 'GPRS'.",
         )
 
+    uploads = list(files or [])
+    if file is not None:
+        uploads.append(file)
+    if not uploads:
+        raise HTTPException(status_code=400, detail="No files uploaded.")
+
+    results = []
+    for upload in uploads:
+        filename = upload.filename or "unnamed"
+        try:
+            contents = await upload.read()
+            rows = _ingest_file(case_id, ft_upper, operator, filename, contents)
+            results.append(
+                {"filename": filename, "status": "SUCCESS", "rows_ingested": rows}
+            )
+        except HTTPException as e:
+            results.append(
+                {"filename": filename, "status": "FAILED", "error": e.detail}
+            )
+        finally:
+            await upload.close()
+
+    succeeded = [r for r in results if r["status"] == "SUCCESS"]
+    if not succeeded:
+        detail = "; ".join(f"{r['filename']}: {r['error']}" for r in results)
+        raise HTTPException(status_code=400, detail=detail)
+
+    total_rows = sum(r["rows_ingested"] for r in succeeded)
+    return {
+        "status": "SUCCESS" if len(succeeded) == len(results) else "PARTIAL",
+        "case_id": case_id,
+        "file_type": ft_upper,
+        # Kept for single-file clients: first filename / total rows.
+        "filename": results[0]["filename"],
+        "rows_ingested": total_rows,
+        "files": results,
+    }
+
+
+def _ingest_file(
+    case_id: str, ft_upper: str, operator: str, filename: str, contents: bytes
+) -> int:
+    """Parse one file and insert it into ClickHouse. Returns rows ingested."""
+    if not contents:
+        raise HTTPException(
+            status_code=400, detail="Uploaded file is empty."
+        )
+
     # Save uploaded file temporarily so parse functions can read from path
-    file_ext = os.path.splitext(file.filename)[1]
+    file_ext = os.path.splitext(filename)[1]
     with tempfile.NamedTemporaryFile(delete=False, suffix=file_ext) as tmp_file:
         tmp_file.write(contents)
         tmp_path = tmp_file.name
@@ -138,7 +190,7 @@ async def upload_telecom_dump(
     pl_df = pl_df.with_columns(
         [
             pl.lit(case_id).alias("case_id"),
-            pl.lit(file.filename).alias("file_id"),
+            pl.lit(filename).alias("file_id"),
         ]
     )
 
@@ -402,10 +454,4 @@ async def upload_telecom_dump(
             status_code=500, detail=f"ClickHouse batch insert failed: {str(e)}"
         )
 
-    return {
-        "status": "SUCCESS",
-        "case_id": case_id,
-        "file_type": ft_upper,
-        "filename": file.filename,
-        "rows_ingested": len(pandas_df),
-    }
+    return len(pandas_df)
