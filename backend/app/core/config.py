@@ -21,5 +21,14 @@ class Settings(BaseSettings):
     # Ollama Local LLM Configuration
     OLLAMA_HOST: str = "http://host.docker.internal:11434"
     OLLAMA_MODEL: str = "qwen2.5-coder:7b"
+    # Seconds Ollama keeps the model in RAM after a request; negative = forever.
+    # Avoids the ~2 min cold start (model load + system-prompt evaluation on CPU).
+    OLLAMA_KEEP_ALIVE: int = -1
+    # Must exceed a cold start on CPU-only hardware (~150 s measured on the dev laptop).
+    OLLAMA_TIMEOUT_SECONDS: float = 300.0
+    # Upper bound on generated tokens, so a rambling answer cannot run for minutes.
+    OLLAMA_NUM_PREDICT: int = 256
+    # Load the model and cache the system prompt when the backend starts.
+    OLLAMA_WARMUP_ON_STARTUP: bool = True
 
 settings = Settings()
