@@ -17,7 +17,10 @@ CREATE TABLE IF NOT EXISTS forensic_logs.cdr_records (
     circle LowCardinality(String),
     source_type LowCardinality(String) DEFAULT 'MOBILE', -- MOBILE (suspect number) | DUMP (tower dump)
     file_id String,
-    ingested_at DateTime('Asia/Kolkata') DEFAULT now() -- upload time; drives the 15-day retention
+    ingested_at DateTime('Asia/Kolkata') DEFAULT now(), -- upload time; drives the 15-day retention
+    latitude Nullable(Float64),      -- location of the record's cell
+    longitude Nullable(Float64),
+    location_source LowCardinality(String) DEFAULT '' -- FILE | TOWER_DB | '' (not found yet)
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(call_timestamp)
 PRIMARY KEY (case_id, caller_id, imei, call_timestamp)
@@ -50,7 +53,10 @@ CREATE TABLE IF NOT EXISTS forensic_logs.ipdr_records (
     operator LowCardinality(String),
     source_type LowCardinality(String) DEFAULT 'MOBILE', -- MOBILE (suspect number) | DUMP (tower dump)
     file_id String,
-    ingested_at DateTime('Asia/Kolkata') DEFAULT now() -- upload time; drives the 15-day retention
+    ingested_at DateTime('Asia/Kolkata') DEFAULT now(), -- upload time; drives the 15-day retention
+    latitude Nullable(Float64),      -- location of the record's cell
+    longitude Nullable(Float64),
+    location_source LowCardinality(String) DEFAULT '' -- FILE | TOWER_DB | '' (not found yet)
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(session_start)
 PRIMARY KEY (case_id, dest_ip, session_start)
@@ -86,12 +92,19 @@ CREATE TABLE IF NOT EXISTS forensic_logs.gprs_records (
     network_type LowCardinality(String), -- 2G, 3G, 4G, 5G
     source_type LowCardinality(String) DEFAULT 'MOBILE', -- MOBILE (suspect number) | DUMP (tower dump)
     file_id String,
-    ingested_at DateTime('Asia/Kolkata') DEFAULT now() -- upload time; drives the 15-day retention
+    ingested_at DateTime('Asia/Kolkata') DEFAULT now(), -- upload time; drives the 15-day retention
+    latitude Nullable(Float64),      -- location of the record's cell
+    longitude Nullable(Float64),
+    location_source LowCardinality(String) DEFAULT '' -- FILE | TOWER_DB | '' (not found yet)
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(session_start)
 PRIMARY KEY (case_id, msisdn, session_start)
 ORDER BY (case_id, msisdn, session_start, imei)
 TTL ingested_at + INTERVAL 15 DAY DELETE;
+
+-- Cell locations come from the PostgreSQL cell_towers master through the
+-- dictionary forensic_logs.cell_towers_dict. The backend creates it on startup
+-- (backend/app/core/schema.py) because it needs the Postgres credentials.
 
 -- 4. TOWER DUMP RECORDS (legacy: no longer written to).
 -- Tower dumps are now stored in cdr_records / ipdr_records / gprs_records with

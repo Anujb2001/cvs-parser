@@ -88,13 +88,16 @@ cvs-parser/
 │       ├── core/
 │       │   ├── config.py           # Settings (pydantic-settings, env-overridable)
 │       │   ├── database.py         # ClickHouse client factory + asyncpg pool
-│       │   ├── schema.py           # Startup migrations that bring an existing ClickHouse volume up to date
+│       │   ├── schema.py           # Startup migrations that bring existing ClickHouse / Postgres volumes up to date
+│       │   ├── tower_locations.py  # Latitude/longitude of records from the cell-tower master
 │       │   └── security.py         # sqlglot SQL sanitizer for LLM output
 │       └── api/
 │           ├── ingestion.py        # POST /ingest/upload: parse → clean → insert
 │           ├── parse_input_file.py # CDR / IPDR / GPRS parsers with format auto-detection
 │           ├── agent.py            # POST /agent/query: English → SQL → results
 │           ├── analytics.py        # Tower-dump matrix and IMEI-swap queries
+│           ├── towers.py           # Cell-tower master: import, summary, lookup
+│           ├── parse_tower_file.py # Parser for operator cell-tower files (repairs damaged rows)
 │           ├── deps.py             # (empty placeholder)
 │           ├── ingestion_old.py    # Legacy ingestion (not mounted, kept for reference)
 │           └── old_parse_input_file.py  # Legacy parsers (not imported)
@@ -106,6 +109,7 @@ cvs-parser/
 │       ├── main.tsx                # React entry point
 │       ├── App.tsx                 # Main screen: case selector, AI query bar, results tabs
 │       ├── components/FileUploadModal.tsx  # Multi-file upload dialog
+│       ├── components/TowerImportModal.tsx # Cell-tower master: import, summary, lookup
 │       ├── services/api.ts         # fetch() wrappers for the backend
 │       └── types/forensic.ts       # Shared TypeScript types
 │
@@ -265,6 +269,39 @@ The **SQL guard** in [backend/app/core/security.py](backend/app/core/security.py
 
 All values are passed as ClickHouse query parameters (`{name:Type}`), never by string concatenation.
 
+### 5. Cell-tower master (cell ID → latitude/longitude)
+
+Operators send a tower list for each state (circle) every month: CGI, provider, circle, town, site name and address, latitude, longitude, azimuth and status. It is **not tied to a case**. Upload it from **Cell Tower Master** in the header ([TowerImportModal.tsx](frontend/src/components/TowerImportModal.tsx)), or with `POST /towers/import`.
+
+```text
+Tower file (.xlsx / .xls / .csv)
+   │  parse_tower_file: find the header row, read every row as text
+   │    • a record starts at a row whose first cell is a CGI (Indian MCC 404/405/406)
+   │    • damaged records are repaired: rows split by a tab/newline in the address,
+   │      whole records joined with "^" in one cell, swapped lat/long, lost decimal
+   │      points (2859599663 → 28.59599663)
+   │    • rejected: coordinates outside India's bounding box
+   ▼
+Postgres cell_towers   upsert by CGI (lower case): new towers added, existing ones
+   │                   updated (location, status, site); towers missing from a newer
+   │                   file are kept, because older records still point at them
+   ▼
+ClickHouse dictionary cell_towers_dict  reloaded
+   ▼
+CDR / IPDR / GPRS records with no location, or located from an older version of the
+master, get latitude/longitude (ALTER TABLE … UPDATE, runs in the background)
+```
+
+Every record has `latitude`, `longitude` and `location_source`:
+
+| `location_source` | Meaning |
+|---|---|
+| `FILE` | The operator file had the coordinates (Airtel *First CGI Lat/Long*, *CGI Latitude/Longitude*). Never overwritten. |
+| `TOWER_DB` | Looked up in the tower master by cell ID (CDR/IPDR `cell_id`, GPRS `cgi`), at upload or after a tower import. |
+| *(empty)* | The cell is not in the master yet. Filled in when a tower file containing it is imported. |
+
+Cell IDs are matched exactly, ignoring case. Tested with the Delhi Jio file: 332,256 rows gave 326,516 towers; 7,279 damaged records were repaired and 7 rejected. On a machine with free memory an import of that size should take well under a minute; on the 8 GB dev laptop with the LLM loaded it took about 3 minutes.
+
 ---
 
 ## Backend modules
@@ -274,7 +311,10 @@ All values are passed as ClickHouse query parameters (`{name:Type}`), never by s
 | [app/main.py](backend/app/main.py) | Creates the FastAPI app. On startup (lifespan) it opens the Postgres pool. Enables CORS for all origins. Mounts the routers under `/api/v1/ingest`, `/api/v1/analytics` and `/api/v1/agent`. Exposes `GET /health`. |
 | [app/core/config.py](backend/app/core/config.py) | `Settings` class (pydantic-settings). Each field can be overridden by an environment variable of the same name. |
 | [app/core/database.py](backend/app/core/database.py) | `get_clickhouse_client()` creates a new `clickhouse-connect` HTTP client on each call. `init_postgres_pool()` and `get_postgres_conn()` manage an asyncpg pool (2–10 connections). No endpoint uses Postgres yet. |
-| [app/core/schema.py](backend/app/core/schema.py) | `apply_clickhouse_migrations()`, run on startup. Each step checks the live schema first (creates `ipdr_records` if missing, adds `source_type` and `ingested_at`, moves the TTL to `ingested_at`), so it runs only once per volume. |
+| [app/api/towers.py](backend/app/api/towers.py) | Cell-tower master endpoints: import (parse, upsert into Postgres, reload the dictionary, locate records), summary, lookup. |
+| [app/api/parse_tower_file.py](backend/app/api/parse_tower_file.py) | `parse_tower_file(path)`: reads a tower file and repairs damaged rows. |
+| [app/core/tower_locations.py](backend/app/core/tower_locations.py) | `fill_locations()` at upload and `update_record_locations()` after a tower import. |
+| [app/core/schema.py](backend/app/core/schema.py) | `apply_postgres_migrations()` (new `cell_towers` columns) and `apply_clickhouse_migrations()`, run on startup. Each step checks the live schema first (creates `ipdr_records` if missing, adds `source_type` and `ingested_at`, moves the TTL to `ingested_at`, adds the location columns, (re)creates the tower dictionary), so it runs only once per volume. |
 | [app/core/security.py](backend/app/core/security.py) | `sanitize_and_validate_sql(raw_sql)` returns `(is_valid, sanitized_sql, error)`. |
 | [app/api/ingestion.py](backend/app/api/ingestion.py) | Upload endpoint and the per-file `_ingest_file()` pipeline described above. |
 | [app/api/parse_input_file.py](backend/app/api/parse_input_file.py) | `parse_cdr_to_dataset`, `parse_ipdr_to_dataset`, `parse_gprs_to_dataset`. |
@@ -294,6 +334,7 @@ React 18 + TypeScript + Vite + Tailwind CSS, with `lucide-react` icons. Cytoscap
 |---|---|
 | [src/main.tsx](frontend/src/main.tsx) | Mounts `<App />` into `#root`. |
 | [src/App.tsx](frontend/src/App.tsx) | The single main screen: <br>• **Header**: editable *Active Case* ID (default `CR-DELHI-2026-0089`) and the *Upload Telecom Logs* button.<br>• **AI query bar**: sends the prompt to `/agent/query` and shows the sanitised SQL that ran.<br>• **Tabs**: *Data Grid* (a table of the query result), *Link Network Graph* and *Cell Tower Map* (both placeholders for now). |
+| [src/components/TowerImportModal.tsx](frontend/src/components/TowerImportModal.tsx) | **Cell Tower Master** dialog (header button, not tied to the active case): import tower files with per-file results (new / updated / moved / status changed / rejected, records given a location), towers per provider and circle, and a CGI lookup. |
 | [src/components/FileUploadModal.tsx](frontend/src/components/FileUploadModal.tsx) | Upload dialog. Pick the data source (Suspect Mobile / Tower Dump), the operator (Airtel / Jio / VI) and the category (CDR / IPDR / GPRS), then select or drag in **multiple** `.csv`/`.xlsx`/`.txt` files. Files are sent one per request in sequence, with per-file progress, row counts and errors. Failed files stay in the list so you can retry them. |
 | [src/services/api.ts](frontend/src/services/api.ts) | `uploadTelecomFile(caseId, fileType, operator, sourceType, files[])` and `queryLocalAgent(caseId, prompt)`. Base URL is `http://localhost:8001/api/v1`. |
 | [src/types/forensic.ts](frontend/src/types/forensic.ts) | `OperatorType`, `FileCategory`, `UploadResponse`, `UploadFileResult`, `AgentQueryResult`, `ForensicRecord`. |
@@ -317,7 +358,9 @@ All tables use `MergeTree` and are partitioned by month (`toYYYYMM`) of their ma
 | `gprs_records` | msisdn, ipv4, ipv6, translated_ip/port, destination_ip/port, session_start/end, download/upload/total_bytes, imei, imsi, cgi, roaming_circle, network_type | `(case_id, msisdn, session_start, imei)` |
 | `tower_dump_records` | *legacy, no longer written to:* tower dumps now go to the three tables above | `(case_id, cell_id, connection_time, msisdn)` |
 
-The three record tables also have `case_id`, `operator` (`AIRTEL` / `JIO` / `VI`), `source_type` (`MOBILE` / `DUMP`), `file_id` (the source filename) and `ingested_at` (upload time) for traceability.
+The three record tables also have `case_id`, `operator` (`AIRTEL` / `JIO` / `VI`), `source_type` (`MOBILE` / `DUMP`), `file_id` (the source filename) and `ingested_at` (upload time) for traceability, plus `latitude`, `longitude` and `location_source` for the record's cell (see [Cell-tower master](#5-cell-tower-master-cell-id--latitudelongitude)).
+
+`forensic_logs.cell_towers_dict` is a ClickHouse dictionary over the Postgres `cell_towers` table (CGI → latitude, longitude). The backend creates it on startup because it needs the Postgres credentials, and reloads it after each tower import.
 
 Schema changes reach an existing volume through [backend/app/core/schema.py](backend/app/core/schema.py), which runs on backend startup. Keep it and `clickhouse-init.sql` in step.
 
@@ -328,10 +371,10 @@ Schema changes reach an existing volume through [backend/app/core/schema.py](bac
 | `users` | Officers, with role `ADMIN` / `INVESTIGATOR` / `ANALYST` and a password hash |
 | `cases` | Case register (status `ACTIVE` / `CLOSED` / `ARCHIVED`, investigating officer) |
 | `sdr_subscribers` | Subscriber details (name, address, ID proof, activation date), indexed by name and ID number |
-| `cell_towers` | Tower master list with lat/long, azimuth and a PostGIS `geom` point (GIST index) |
+| `cell_towers` | Cell-tower master, independent of cases: CGI (lower case), provider, circle, town, site, address, lat/long, azimuth, status, PostGIS `geom` point (GIST index), source file and first/last import time |
 | `audit_logs` | Who ran what query, on which case, and when, for court compliance |
 
-The schema exists, but the backend does not read or write these tables yet.
+Only `cell_towers` is used so far. Its new columns reach existing volumes through [backend/app/core/schema.py](backend/app/core/schema.py).
 
 ---
 
@@ -388,6 +431,31 @@ Returns `{ status, matched_count, data: [{ msisdn, towers_matched, towers[] }] }
 ### `GET /analytics/imei-swap/{imei}?case_id=...`
 
 Returns `{ target_imei, sims_found: [{ msisdn, imsi, operator, first_seen, last_seen, call_count }] }`.
+
+### `POST /towers/import` (multipart/form-data)
+
+`files`: one or more tower files (`.xlsx`, `.xls`, `.csv`). Not linked to a case.
+
+```json
+{
+  "status": "SUCCESS",
+  "files": [{ "filename": "Delhi Tower Cell ID info.xlsx", "status": "SUCCESS", "rows_read": 332256,
+              "towers": 326516, "added": 326516, "updated": 0, "relocated": 0, "status_changed": 0,
+              "kept_not_in_file": 0, "recovered": 7279, "rejected": { "no valid latitude/longitude": 7 },
+              "operators": ["JIO"], "circles": ["Delhi"] }],
+  "records_located": { "cdr": 7, "ipdr": 0, "gprs": 0 },
+  "location_error": null
+}
+```
+`records_located` counts stored records being given a location; the update runs in the background.
+
+### `GET /towers/summary`
+
+Towers per provider and circle: `{ total, groups: [{ operator, circle, towers, decommissioned, last_imported_at, last_file }] }`.
+
+### `GET /towers/lookup/{cell_id}`
+
+One tower by CGI (case-insensitive), or 404.
 
 ### `GET /health`
 
@@ -451,12 +519,13 @@ The design documents describe the finished platform. These items are where the c
 **Bugs**
 - **`caller_id` means different things per operator.** Airtel and VI CDRs put the target (the number the report is about) in `caller_id`, whatever the call direction. Jio puts the calling party there, so for incoming Jio calls the target is in `receiver_id`. The tower-dump matrix reads `caller_id`, so it can miss Jio numbers that only received calls.
 - **Phone numbers are not normalised.** The same number can appear as `9896846104`, `919896846104` or `09718268559`, depending on operator and file type.
+- **Cell IDs are matched to the tower master exactly (ignoring case), with no format conversion.** Jio IPDR files give 15-character cell IDs (`40585810b054000`), while Jio CDRs and the Jio tower file use 13 (`4058580174015`). Whether they can be mapped is unverified: it needs a tower file for the same circle. Airtel uses `404-10-202-44878`, and no Airtel or VI tower file has been tested yet.
 - **Large IPDR files are slow.** A 59,000-row VI IPDR file took 1–4 minutes in testing, because the parsers loop over rows in Python (`iterrows`, per-row `.at`).
 - Older installs may still have an empty table named `forensic_logsipdr_records` (from an old typo in the init script). It is unused and safe to drop.
 - **Ollama env var name.** `docker-compose.yml` sets `OLLAMA_BASE_URL`, but the code reads `OLLAMA_HOST`. It works only because the default value happens to be the same.
 
 **Not implemented yet**
-- Postgres tables (cases, users, SDR, towers, audit) are created but unused: no login/RBAC, case management, SDR lookup or audit logging.
+- Postgres tables (cases, users, SDR, audit) are created but unused: no login/RBAC, case management, SDR lookup or audit logging.
 - Link graph (Cytoscape) and GIS map (Leaflet) tabs are placeholders. The data grid is a plain table, not virtualised.
 - No PDF/Excel export, no LangGraph multi-step agent, and no separate read-only (`analyst_readonly`) ClickHouse user for the agent.
 

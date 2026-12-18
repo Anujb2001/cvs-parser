@@ -44,19 +44,31 @@ CREATE INDEX IF NOT EXISTS idx_sdr_name ON sdr_subscribers(subscriber_name);
 CREATE INDEX IF NOT EXISTS idx_sdr_id_proof ON sdr_subscribers(id_proof_number);
 
 -- 4. CELL TOWER MASTER DIRECTORY (GIS ENABLED)
+-- Not tied to a case. Loaded from the operators' monthly per-state files through
+-- POST /api/v1/towers/import: upserted by CGI (cell_id, lower case), never deleted.
+-- Existing volumes get these columns from backend/app/core/schema.py.
 CREATE TABLE IF NOT EXISTS cell_towers (
     cell_id VARCHAR(64) PRIMARY KEY,
     operator VARCHAR(32) NOT NULL,
-    circle VARCHAR(32),
+    circle TEXT,
     site_address TEXT,
     latitude DOUBLE PRECISION NOT NULL,
     longitude DOUBLE PRECISION NOT NULL,
     azimuth INT CHECK (azimuth BETWEEN 0 AND 360),
-    geom GEOMETRY(Point, 4326)
+    geom GEOMETRY(Point, 4326),
+    town TEXT,
+    site_name TEXT,
+    landmark TEXT,
+    status TEXT,                       -- as in the file: IN SERVICE, COMMISSIONED, ...
+    status_changed_at TIMESTAMP,
+    source_file TEXT,                  -- file of the latest import that contained the tower
+    first_imported_at TIMESTAMPTZ DEFAULT now(),
+    last_imported_at TIMESTAMPTZ DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS idx_cell_towers_geom ON cell_towers USING GIST(geom);
 CREATE INDEX IF NOT EXISTS idx_cell_towers_operator ON cell_towers(operator);
+CREATE INDEX IF NOT EXISTS idx_cell_towers_operator_circle ON cell_towers(operator, circle);
 
 -- 5. AUDIT LOGS FOR COURT COMPLIANCE
 CREATE TABLE IF NOT EXISTS audit_logs (

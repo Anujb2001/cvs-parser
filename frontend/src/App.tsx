@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Shield, Database, Search, Terminal, Cpu, MapPin, Network, Table } from 'lucide-react';
+import { Shield, Database, Search, Terminal, Cpu, MapPin, Network, Table, RadioTower } from 'lucide-react';
 import { FileUploadModal } from './components/FileUploadModal';
+import { TowerImportModal } from './components/TowerImportModal';
 import { queryLocalAgent } from './services/api';
 import { AgentQueryResult } from './types/forensic';
 
@@ -8,6 +9,7 @@ export const App: React.FC = () => {
   const [caseId, setCaseId] = useState<string>('CR-DELHI-2026-0089');
   const [activeTab, setActiveTab] = useState<'GRID' | 'GRAPH' | 'MAP'>('GRID');
   const [showUploadModal, setShowUploadModal] = useState<boolean>(false);
+  const [showTowerModal, setShowTowerModal] = useState<boolean>(false);
   const [prompt, setPrompt] = useState<string>('');
   const [agentLoading, setAgentLoading] = useState<boolean>(false);
   const [queryResults, setQueryResults] = useState<AgentQueryResult | null>(null);
@@ -53,6 +55,15 @@ export const App: React.FC = () => {
             />
           </div>
 
+          {/* Cell-tower master is shared by all cases, so it sits apart from the case selector */}
+          <button
+            onClick={() => setShowTowerModal(true)}
+            className="px-4 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 font-semibold text-sm rounded-lg flex items-center space-x-2 transition-all"
+          >
+            <RadioTower className="w-4 h-4 text-amber-400" />
+            <span>Cell Tower Master</span>
+          </button>
+
           <button
             onClick={() => setShowUploadModal(!showUploadModal)}
             className="px-4 py-2 bg-blue-600 hover:bg-blue-500 font-semibold text-sm rounded-lg shadow-lg shadow-blue-500/20 flex items-center space-x-2 transition-all"
@@ -79,6 +90,22 @@ export const App: React.FC = () => {
                 currentCaseId={caseId}
                 onUploadSuccess={() => setShowUploadModal(false)}
               />
+            </div>
+          </div>
+        )}
+
+        {/* Cell Tower Master Overlay (not linked to the active case) */}
+        {showTowerModal && (
+          <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+            <div className="relative">
+              <button
+                onClick={() => setShowTowerModal(false)}
+                className="absolute -top-3 -right-3 z-10 bg-slate-800 hover:bg-slate-700 text-slate-400 p-1.5 rounded-full border border-slate-700"
+                aria-label="Close cell tower master"
+              >
+                ✕
+              </button>
+              <TowerImportModal />
             </div>
           </div>
         )}

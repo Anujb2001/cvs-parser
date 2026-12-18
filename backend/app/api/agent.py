@@ -43,6 +43,7 @@ When the officer asks about a tower dump / dump data, filter `source_type = 'DUM
 when they ask about a suspect's own CDR/IPDR/GPRS, filter `source_type = 'MOBILE'`.
 If they don't say, do not filter on `source_type`.
 `operator` is the provider: 'AIRTEL', 'JIO' or 'VI'.
+`latitude`/`longitude` are NULL when the cell tower's location is not known.
 
 1. `forensic_logs.cdr_records` (Call Detail Records)
    - `case_id` (String)
@@ -59,6 +60,7 @@ If they don't say, do not filter on `source_type`.
    - `operator` (LowCardinality(String))
    - `circle` (LowCardinality(String)) - Telecom circle/state region
    - `source_type` (LowCardinality(String)) - 'MOBILE' or 'DUMP'
+   - `latitude`, `longitude` (Nullable(Float64)) - location of the record's cell tower
    - `file_id` (String)
 
 2. `forensic_logs.ipdr_records` (Internet Protocol Detail Records)
@@ -80,6 +82,7 @@ If they don't say, do not filter on `source_type`.
    - `cell_id` (String)
    - `operator` (LowCardinality(String))
    - `source_type` (LowCardinality(String)) - 'MOBILE' or 'DUMP'
+   - `latitude`, `longitude` (Nullable(Float64)) - location of the record's cell tower
    - `file_id` (String)
 
 3. `forensic_logs.gprs_records` (GPRS / Mobile Data Sessions)
@@ -103,6 +106,7 @@ If they don't say, do not filter on `source_type`.
    - `operator` (LowCardinality(String))
    - `network_type` (LowCardinality(String)) - 2G/4G/5G
    - `source_type` (LowCardinality(String)) - 'MOBILE' or 'DUMP'
+   - `latitude`, `longitude` (Nullable(Float64)) - location of the record's cell tower
    - `file_id` (String)
 
 CRITICAL RULES:

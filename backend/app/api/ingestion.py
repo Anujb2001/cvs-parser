@@ -11,6 +11,7 @@ from app.api.parse_input_file import (
     parse_ipdr_to_dataset,
 )
 from app.core.database import get_clickhouse_client
+from app.core.tower_locations import fill_locations
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 import numpy as np
 import pandas as pd
@@ -139,11 +140,17 @@ async def upload_telecom_dump(
         filename = upload.filename or "unnamed"
         try:
             contents = await upload.read()
-            rows = _ingest_file(
+            rows, located = _ingest_file(
                 case_id, ft_upper, st_upper, operator, filename, contents
             )
             results.append(
-                {"filename": filename, "status": "SUCCESS", "rows_ingested": rows}
+                {
+                    "filename": filename,
+                    "status": "SUCCESS",
+                    "rows_ingested": rows,
+                    # rows with latitude/longitude: from_file / from_tower_db / missing
+                    "located": located,
+                }
             )
         except HTTPException as e:
             results.append(
@@ -177,8 +184,10 @@ def _ingest_file(
     operator: str,
     filename: str,
     contents: bytes,
-) -> int:
-    """Parse one file and insert it into ClickHouse. Returns rows ingested."""
+) -> tuple:
+    """Parse one file and insert it into ClickHouse.
+
+    Returns (rows ingested, location counts from fill_locations)."""
     if not contents:
         raise HTTPException(
             status_code=400, detail="Uploaded file is empty."
@@ -256,6 +265,9 @@ def _ingest_file(
             "source_type",
             "circle",
             "file_id",
+            "latitude",
+            "longitude",
+            "location_source",
         ]
 
     elif ft_upper == "IPDR":
@@ -280,6 +292,9 @@ def _ingest_file(
             "operator",
             "source_type",
             "file_id",
+            "latitude",
+            "longitude",
+            "location_source",
         ]
 
     elif ft_upper == "GPRS":
@@ -306,6 +321,9 @@ def _ingest_file(
             "source_type",
             "network_type",
             "file_id",
+            "latitude",
+            "longitude",
+            "location_source",
         ]
 
     # Populating missing fields with default fallbacks
@@ -502,6 +520,8 @@ def _ingest_file(
         "public_ip_v6",
         "dest_ip",
         "dest_ip_v6",
+        "latitude",
+        "longitude",
     ]
 
     for col in pandas_df.columns:
@@ -520,6 +540,10 @@ def _ingest_file(
     # 6. ClickHouse Batch Ingestion
     ch_client = get_clickhouse_client()
 
+    # Cell location: keep the file's coordinates, look up the rest by cell ID
+    cell_col = "cgi" if ft_upper == "GPRS" else "cell_id"
+    located = fill_locations(ch_client, pandas_df, cell_col)
+
     try:
         ch_client.insert_df(table=target_table, df=pandas_df)
     except Exception as e:
@@ -527,4 +551,4 @@ def _ingest_file(
             status_code=500, detail=f"ClickHouse batch insert failed: {str(e)}"
         )
 
-    return len(pandas_df)
+    return len(pandas_df), located

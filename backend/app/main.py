@@ -4,16 +4,19 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from app.core.config import settings
+from app.core import database
 from app.core.database import init_postgres_pool
-from app.core.schema import apply_clickhouse_migrations
-from app.api import ingestion, analytics, agent
+from app.core.schema import apply_clickhouse_migrations, apply_postgres_migrations
+from app.api import ingestion, analytics, agent, towers
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Initialize async database connection pools on startup
     await init_postgres_pool()
 
-    # Bring an existing ClickHouse volume up to the current schema
+    # Bring existing database volumes up to the current schema. Postgres
+    # first: the ClickHouse tower dictionary reads the Postgres cell_towers table.
+    await apply_postgres_migrations(database.postgres_pool)
     await asyncio.to_thread(apply_clickhouse_migrations)
 
     # Warm up the local LLM in the background: on CPU this takes ~2 min, and
@@ -46,6 +49,7 @@ app.add_middleware(
 app.include_router(ingestion.router, prefix=f"{settings.API_V1_STR}/ingest", tags=["Ingestion"])
 app.include_router(analytics.router, prefix=f"{settings.API_V1_STR}/analytics", tags=["Analytics"])
 app.include_router(agent.router, prefix=f"{settings.API_V1_STR}/agent", tags=["AI Agent"])
+app.include_router(towers.router, prefix=f"{settings.API_V1_STR}/towers", tags=["Cell Towers"])
 
 @app.get("/health")
 def health_check():

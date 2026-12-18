@@ -8,7 +8,9 @@ once the database is up to date. Keep this file and clickhouse-init.sql in step.
 
 import logging
 
+from app.core.config import settings
 from app.core.database import get_clickhouse_client
+from app.core.tower_locations import TOWER_DICT
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,12 @@ RECORD_TABLES = {
 
 SOURCE_TYPE_COLUMN = "source_type LowCardinality(String) DEFAULT 'MOBILE'"
 INGESTED_AT_COLUMN = "ingested_at DateTime('Asia/Kolkata') DEFAULT now()"
+# Location of the record's cell. location_source: 'FILE' | 'TOWER_DB' | ''
+LOCATION_COLUMNS = [
+    ("latitude", "latitude Nullable(Float64)"),
+    ("longitude", "longitude Nullable(Float64)"),
+    ("location_source", "location_source LowCardinality(String) DEFAULT ''"),
+]
 # Retention counts from upload, not from the event: operator data is usually
 # older than 15 days when it arrives and would otherwise be deleted at once.
 RETENTION_TTL = "ingested_at + INTERVAL 15 DAY DELETE"
@@ -52,7 +60,10 @@ CREATE_IPDR_TABLE = f"""
         operator LowCardinality(String),
         {SOURCE_TYPE_COLUMN},
         file_id String,
-        {INGESTED_AT_COLUMN}
+        {INGESTED_AT_COLUMN},
+        latitude Nullable(Float64),
+        longitude Nullable(Float64),
+        location_source LowCardinality(String) DEFAULT ''
     ) ENGINE = MergeTree()
     PARTITION BY toYYYYMM(session_start)
     PRIMARY KEY (case_id, dest_ip, session_start)
@@ -96,9 +107,40 @@ def _migrate_table(client, table: str, source_type_after: str) -> None:
         client.command(f"ALTER TABLE {DB}.{table} MATERIALIZE COLUMN ingested_at")
         logger.info("%s: added ingested_at", table)
 
+    for name, definition in LOCATION_COLUMNS:
+        if name not in columns:
+            client.command(f"ALTER TABLE {DB}.{table} ADD COLUMN {definition}")
+            logger.info("%s: added %s", table, name)
+
     if "TTL ingested_at" not in _create_query(client, table):
         client.command(f"ALTER TABLE {DB}.{table} MODIFY TTL {RETENTION_TTL}")
         logger.info("%s: retention now counts from ingested_at", table)
+
+
+def _tower_dictionary_ddl() -> str:
+    """ClickHouse view of the Postgres cell-tower master, keyed by lower-case CGI.
+
+    Recreated on every start so it follows the Postgres settings. LIFETIME(0):
+    never reloaded on its own; the tower import runs SYSTEM RELOAD DICTIONARY.
+    """
+    def q(value) -> str:
+        return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+    return f"""
+        CREATE OR REPLACE DICTIONARY {TOWER_DICT} (
+            cell_id String,
+            latitude Float64,
+            longitude Float64
+        )
+        PRIMARY KEY cell_id
+        SOURCE(POSTGRESQL(
+            host {q(settings.POSTGRES_HOST)} port {int(settings.POSTGRES_PORT)}
+            user {q(settings.POSTGRES_USER)} password {q(settings.POSTGRES_PASSWORD)}
+            db {q(settings.POSTGRES_DB)} table 'cell_towers'
+        ))
+        LAYOUT(COMPLEX_KEY_HASHED())
+        LIFETIME(0)
+    """
 
 
 def apply_clickhouse_migrations() -> None:
@@ -108,7 +150,44 @@ def apply_clickhouse_migrations() -> None:
         client.command(CREATE_IPDR_TABLE)
         for table, source_type_after in RECORD_TABLES.items():
             _migrate_table(client, table, source_type_after)
+        client.command(_tower_dictionary_ddl())
     except Exception as e:
         logger.error("ClickHouse migration failed (%s): %s", type(e).__name__, e)
         return
     logger.info("ClickHouse schema is up to date")
+
+
+# Cell-tower master (PostgreSQL). Operators send one file per circle every
+# month: towers are upserted by CGI and never deleted, because records from
+# earlier months still point at towers that later drop out of the files.
+POSTGRES_MIGRATIONS = [
+    "ALTER TABLE cell_towers ALTER COLUMN circle TYPE TEXT",
+    """ALTER TABLE cell_towers
+        ADD COLUMN IF NOT EXISTS town TEXT,
+        ADD COLUMN IF NOT EXISTS site_name TEXT,
+        ADD COLUMN IF NOT EXISTS landmark TEXT,
+        ADD COLUMN IF NOT EXISTS status TEXT,
+        ADD COLUMN IF NOT EXISTS status_changed_at TIMESTAMP,
+        ADD COLUMN IF NOT EXISTS source_file TEXT,
+        ADD COLUMN IF NOT EXISTS first_imported_at TIMESTAMPTZ DEFAULT now(),
+        ADD COLUMN IF NOT EXISTS last_imported_at TIMESTAMPTZ DEFAULT now()""",
+    "CREATE INDEX IF NOT EXISTS idx_cell_towers_operator_circle ON cell_towers(operator, circle)",
+]
+
+
+async def apply_postgres_migrations(pool) -> None:
+    """Bring the Postgres schema up to date. Logs failures, never raises."""
+    try:
+        async with pool.acquire() as conn:
+            circle_type = await conn.fetchval(
+                "SELECT data_type FROM information_schema.columns "
+                "WHERE table_name = 'cell_towers' AND column_name = 'circle'"
+            )
+            for statement in POSTGRES_MIGRATIONS:
+                if "ALTER COLUMN circle TYPE TEXT" in statement and circle_type == "text":
+                    continue
+                await conn.execute(statement)
+    except Exception as e:
+        logger.error("Postgres migration failed (%s): %s", type(e).__name__, e)
+        return
+    logger.info("Postgres schema is up to date")
