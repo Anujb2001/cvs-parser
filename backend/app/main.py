@@ -5,12 +5,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from app.core.config import settings
 from app.core.database import init_postgres_pool
+from app.core.schema import apply_clickhouse_migrations
 from app.api import ingestion, analytics, agent
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Initialize async database connection pools on startup
     await init_postgres_pool()
+
+    # Bring an existing ClickHouse volume up to the current schema
+    await asyncio.to_thread(apply_clickhouse_migrations)
 
     # Warm up the local LLM in the background: on CPU this takes ~2 min, and
     # the API must be able to serve ingestion requests in the meantime.

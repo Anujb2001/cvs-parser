@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { Upload, FileText, CheckCircle2, AlertCircle, Loader2, X } from 'lucide-react';
+import { Upload, FileText, CheckCircle2, AlertCircle, Loader2, X, Smartphone, RadioTower } from 'lucide-react';
 import { uploadTelecomFile } from '../services/api';
-import { OperatorType, FileCategory } from '../types/forensic';
+import { OperatorType, FileCategory, SourceType } from '../types/forensic';
 
 interface Props {
   currentCaseId: string;
@@ -14,9 +14,22 @@ type FileStatus =
   | { state: 'error'; error: string };
 
 const ACCEPTED_EXTENSIONS = /\.(csv|xlsx|txt)$/i;
+
+const SOURCE_OPTIONS: { value: SourceType; label: string; hint: string; Icon: typeof Smartphone }[] = [
+  { value: 'MOBILE', label: 'Suspect Mobile', hint: 'Records of one mobile number', Icon: Smartphone },
+  { value: 'DUMP', label: 'Tower Dump', hint: 'All numbers seen on a cell ID', Icon: RadioTower },
+];
+const SOURCE_LABEL: Record<SourceType, string> = { MOBILE: 'Suspect Mobile', DUMP: 'Tower Dump' };
+
+const CATEGORY_LABEL: Record<FileCategory, string> = {
+  CDR: 'CDR (Voice/SMS)',
+  IPDR: 'IPDR',
+  GPRS: 'GPRS (Data)',
+};
 const fileKey = (f: File) => `${f.name}:${f.size}:${f.lastModified}`;
 
 export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSuccess }) => {
+  const [sourceType, setSourceType] = useState<SourceType>('MOBILE');
   const [operator, setOperator] = useState<OperatorType>('AIRTEL');
   const [fileType, setFileType] = useState<FileCategory>('CDR');
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
@@ -58,7 +71,7 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     if (selectedFiles.length === 0) {
-      setStatusMessage({ type: 'error', text: 'Please select at least one CDR, IPDR, or IPDump file first.' });
+      setStatusMessage({ type: 'error', text: 'Please select at least one CDR, IPDR, or GPRS file first.' });
       return;
     }
 
@@ -73,7 +86,7 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
       const key = fileKey(file);
       setFileStatus((prev) => ({ ...prev, [key]: { state: 'uploading' } }));
       try {
-        const res = await uploadTelecomFile(currentCaseId, fileType, operator, [file]);
+        const res = await uploadTelecomFile(currentCaseId, fileType, operator, sourceType, [file]);
         totalRows += res.rows_ingested;
         succeeded.push(file);
         setFileStatus((prev) => ({ ...prev, [key]: { state: 'done', rows: res.rows_ingested } }));
@@ -89,7 +102,7 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
     if (failedCount === 0) {
       setStatusMessage({
         type: 'success',
-        text: `Successfully ingested ${totalRows.toLocaleString()} records from ${succeeded.length} file(s) into ClickHouse!`,
+        text: `Successfully ingested ${totalRows.toLocaleString()} ${SOURCE_LABEL[sourceType]} records from ${succeeded.length} file(s) into ClickHouse!`,
       });
       setSelectedFiles([]);
       setFileStatus({});
@@ -114,15 +127,47 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
         <Upload className="w-6 h-6 text-blue-500" />
         <div>
           <h2 className="text-lg font-bold">Ingest Telecom Dump</h2>
-          <p className="text-xs text-slate-400">Supports CDR, IPDR, and IPDump for Airtel, Jio & Vodafone Idea</p>
+          <p className="text-xs text-slate-400">
+            Suspect mobile data or tower dumps (CDR, IPDR, GPRS) for Airtel, Jio & Vodafone Idea
+          </p>
         </div>
       </div>
 
       <form onSubmit={handleUpload} className="space-y-5">
+        {/* Data Source Selection: both go to the same tables, tagged by source_type */}
+        <div>
+          <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
+            1. Select Data Source
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            {SOURCE_OPTIONS.map(({ value, label, hint, Icon }) => (
+              <button
+                type="button"
+                key={value}
+                onClick={() => setSourceType(value)}
+                disabled={uploading}
+                className={`py-2 px-3 rounded-lg text-left border transition-all flex items-center space-x-3 ${
+                  sourceType === value
+                    ? 'bg-amber-600 border-amber-500 text-white shadow-lg shadow-amber-500/30'
+                    : 'bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700'
+                }`}
+              >
+                <Icon className="w-5 h-5 flex-shrink-0" />
+                <span>
+                  <span className="block text-sm font-semibold">{label}</span>
+                  <span className={`block text-xs ${sourceType === value ? 'text-amber-100' : 'text-slate-500'}`}>
+                    {hint}
+                  </span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+
         {/* Operator Selection */}
         <div>
           <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
-            1. Select Telecom Operator
+            2. Select Telecom Operator
           </label>
           <div className="grid grid-cols-3 gap-3">
             {(['AIRTEL', 'JIO', 'VI'] as OperatorType[]).map((op) => (
@@ -145,10 +190,10 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
         {/* File Category Selection */}
         <div>
           <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
-            2. Select Dump Category
+            3. Select File Category
           </label>
           <div className="grid grid-cols-3 gap-3">
-            {(['CDR', 'IPDR', 'IPDUMP'] as FileCategory[]).map((cat) => (
+            {(['CDR', 'IPDR', 'GPRS'] as FileCategory[]).map((cat) => (
               <button
                 type="button"
                 key={cat}
@@ -159,7 +204,7 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
                     : 'bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700'
                 }`}
               >
-                {cat === 'IPDUMP' ? 'IP Dump (App)' : cat}
+                {CATEGORY_LABEL[cat]}
               </button>
             ))}
           </div>
@@ -168,7 +213,7 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
         {/* Dropzone File Upload Input */}
         <div>
           <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
-            3. Select Files (.csv, .xlsx, .txt)
+            4. Select Files (.csv, .xlsx, .txt)
           </label>
           <div
             onDragOver={(e) => {
@@ -277,7 +322,7 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
               <Upload className="w-5 h-5" />
               <span>
                 Ingest {selectedFiles.length > 1 ? `${selectedFiles.length} ` : ''}
-                {operator} {fileType} Log File{selectedFiles.length > 1 ? 's' : ''}
+                {operator} {SOURCE_LABEL[sourceType]} {fileType} File{selectedFiles.length > 1 ? 's' : ''}
               </span>
             </>
           )}

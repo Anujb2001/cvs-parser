@@ -1,9 +1,9 @@
 # cvs-parser — Analytic Intelligence Platform
 
-An offline, air-gapped platform for analysing telecom records received from operators (Airtel, Jio, Vodafone Idea). Investigators upload raw **CDR**, **IPDR** and **GPRS / IP dump** files. The platform:
+An offline, air-gapped platform for analysing telecom records received from operators (Airtel, Jio, Vodafone Idea). Investigators upload raw **CDR**, **IPDR** and **GPRS** files of two kinds: **suspect mobile** data (records of one number) and **tower dumps** (every number seen on a cell ID in a time window). Both kinds go into the same tables, tagged by `source_type`. The platform:
 
 1. detects each file's layout and normalises it into one standard schema,
-2. stores the records in **ClickHouse**, which deletes them automatically after 15 days,
+2. stores the records in **ClickHouse**, which deletes them automatically 15 days after upload,
 3. lets officers query the data in plain English through a **local LLM** (Ollama). The LLM writes SQL, and a guard checks that SQL before it runs.
 
 The whole stack runs in Docker on a local machine (WSL 2 / Ubuntu). It needs no internet connection at runtime.
@@ -78,7 +78,7 @@ cvs-parser/
 │   └── postgres/
 │       ├── Dockerfile                          # PostGIS + IST timezone
 │       └── init-scripts/01-init-postgis.sql    # Postgres schema (users, cases, SDR, towers, audit)
-├── scripts/clickhouse-init.sql     # ClickHouse schema (cdr/ipdr/gprs/tower_dump tables + TTL)
+├── scripts/clickhouse-init.sql     # ClickHouse schema for new volumes (cdr/ipdr/gprs tables + TTL)
 │
 ├── backend/
 │   ├── Dockerfile
@@ -88,6 +88,7 @@ cvs-parser/
 │       ├── core/
 │       │   ├── config.py           # Settings (pydantic-settings, env-overridable)
 │       │   ├── database.py         # ClickHouse client factory + asyncpg pool
+│       │   ├── schema.py           # Startup migrations that bring an existing ClickHouse volume up to date
 │       │   └── security.py         # sqlglot SQL sanitizer for LLM output
 │       └── api/
 │           ├── ingestion.py        # POST /ingest/upload: parse → clean → insert
@@ -165,7 +166,7 @@ docker compose exec postgres_db psql -U lea_admin -d forensic_db
 Entry point: `POST /api/v1/ingest/upload` in [backend/app/api/ingestion.py](backend/app/api/ingestion.py).
 
 ```text
-Upload (1..N files, same type + operator)
+Upload (1..N files, same type + operator + source_type)
    │
    ├─ for each file (independently; one bad file does not stop the others)
    │    1. Reject empty files
@@ -176,17 +177,20 @@ Upload (1..N files, same type + operator)
    │         GPRS → parse_gprs_to_dataset
    │    4. Delete the temp file
    │    5. Convert to Polars; strip whitespace and stray quotes from every value
-   │    6. Add metadata: case_id, file_id (= original filename), operator (form
-   │       value, used only if the file has no operator column)
+   │    6. Add metadata: case_id, file_id (= original filename), source_type
+   │       (MOBILE | DUMP) and operator (always the provider chosen at upload;
+   │       files have no real provider column). ingested_at defaults to now()
    │    7. Add any missing target columns as NULL and put columns in table order
    │    8. Parse timestamp strings, trying these formats in order:
+   │         %Y-%m-%d %H:%M:%S%.f (what the parsers produce)
    │         %d-%m-%Y %H:%M:%S · %d/%m/%Y %H:%M:%S · %Y-%m-%d %H:%M:%S
    │         %d-%b-%Y %H:%M:%S · %d-%m-%y %H:%M     → otherwise "now"
    │       (IPDR/GPRS session_end falls back to session_start)
    │    9. Type coercion in pandas:
    │         • duration/ports/bytes → unsigned ints (bad values → 0)
    │         • CDR call_type → Enum8 code (map_call_type_enum)
-   │         • IP columns validated as IPv4 / IPv6 (invalid → NULL)
+   │         • IP columns validated as IPv4 / IPv6 (invalid → NULL; in the
+   │           non-Nullable IPDR public_ip / dest_ip → 0.0.0.0)
    │         • remaining text columns → str, NULL → ""
    │   10. ch_client.insert_df(target_table, df)   ──► ClickHouse
    │
@@ -244,11 +248,11 @@ sanitize_and_validate_sql   — app/core/security.py (sqlglot, ClickHouse dialec
 ClickHouse query  ──►  { generated_sql, columns, rows }
 ```
 
-The **system prompt** describes the `cdr_records`, `ipdr_records` and `tower_dump_records` schemas. It tells the model to return only one SQL block, to use SELECT only, to always filter by `case_id`, and to use ClickHouse IP and time functions. It also lists each table's primary-key order so the generated filters can use the index.
+The **system prompt** describes the `cdr_records`, `ipdr_records` and `gprs_records` schemas, including `source_type` ('MOBILE' for suspect data, 'DUMP' for tower dumps). It tells the model to return only one SQL block, to use SELECT only, to always filter by `case_id`, and to use ClickHouse IP and time functions. It also lists each table's primary-key order so the generated filters can use the index.
 
 The **SQL guard** in [backend/app/core/security.py](backend/app/core/security.py) is the main safety layer:
 - The query must parse as `SELECT` or `UNION`. Anything else (INSERT, ALTER, DROP, …) is rejected.
-- Every referenced table must be in `ALLOWED_TABLES`: `cdr_records`, `ipdr_records`, `tower_dump_records`, `cell_towers`, `sdr_subscribers`.
+- Every referenced table must be in `ALLOWED_TABLES`: `cdr_records`, `ipdr_records`, `gprs_records`, `tower_dump_records`, `cell_towers`, `sdr_subscribers`.
 - Calls to `file`, `url`, `s3`, `remote` and `eval` are blocked, so a query cannot reach the filesystem or the network.
 - A `LIMIT 5000` is added if the query has none.
 
@@ -256,7 +260,7 @@ The **SQL guard** in [backend/app/core/security.py](backend/app/core/security.py
 
 [backend/app/api/analytics.py](backend/app/api/analytics.py) has hand-written, parameterised ClickHouse queries for common investigation patterns:
 
-- **Tower-dump matrix** (`POST /analytics/matrix`): finds mobile numbers seen on **every** one of the given cell IDs within a time window. Use it to find who was present at several incident locations.
+- **Tower-dump matrix** (`POST /analytics/matrix`): finds mobile numbers seen on **every** one of the given cell IDs within a time window. Use it to find who was present at several incident locations. It searches `source_type = 'DUMP'` rows of all three tables (CDR `cell_id`, IPDR `cell_id`, GPRS `cgi`), comparing cell IDs case-insensitively.
 - **IMEI swap** (`GET /analytics/imei-swap/{imei}`): lists every SIM (MSISDN/IMSI/operator) used in one handset, with first/last seen times and call counts from the CDRs.
 
 All values are passed as ClickHouse query parameters (`{name:Type}`), never by string concatenation.
@@ -270,6 +274,7 @@ All values are passed as ClickHouse query parameters (`{name:Type}`), never by s
 | [app/main.py](backend/app/main.py) | Creates the FastAPI app. On startup (lifespan) it opens the Postgres pool. Enables CORS for all origins. Mounts the routers under `/api/v1/ingest`, `/api/v1/analytics` and `/api/v1/agent`. Exposes `GET /health`. |
 | [app/core/config.py](backend/app/core/config.py) | `Settings` class (pydantic-settings). Each field can be overridden by an environment variable of the same name. |
 | [app/core/database.py](backend/app/core/database.py) | `get_clickhouse_client()` creates a new `clickhouse-connect` HTTP client on each call. `init_postgres_pool()` and `get_postgres_conn()` manage an asyncpg pool (2–10 connections). No endpoint uses Postgres yet. |
+| [app/core/schema.py](backend/app/core/schema.py) | `apply_clickhouse_migrations()`, run on startup. Each step checks the live schema first (creates `ipdr_records` if missing, adds `source_type` and `ingested_at`, moves the TTL to `ingested_at`), so it runs only once per volume. |
 | [app/core/security.py](backend/app/core/security.py) | `sanitize_and_validate_sql(raw_sql)` returns `(is_valid, sanitized_sql, error)`. |
 | [app/api/ingestion.py](backend/app/api/ingestion.py) | Upload endpoint and the per-file `_ingest_file()` pipeline described above. |
 | [app/api/parse_input_file.py](backend/app/api/parse_input_file.py) | `parse_cdr_to_dataset`, `parse_ipdr_to_dataset`, `parse_gprs_to_dataset`. |
@@ -289,8 +294,8 @@ React 18 + TypeScript + Vite + Tailwind CSS, with `lucide-react` icons. Cytoscap
 |---|---|
 | [src/main.tsx](frontend/src/main.tsx) | Mounts `<App />` into `#root`. |
 | [src/App.tsx](frontend/src/App.tsx) | The single main screen: <br>• **Header**: editable *Active Case* ID (default `CR-DELHI-2026-0089`) and the *Upload Telecom Logs* button.<br>• **AI query bar**: sends the prompt to `/agent/query` and shows the sanitised SQL that ran.<br>• **Tabs**: *Data Grid* (a table of the query result), *Link Network Graph* and *Cell Tower Map* (both placeholders for now). |
-| [src/components/FileUploadModal.tsx](frontend/src/components/FileUploadModal.tsx) | Upload dialog. Pick the operator (Airtel / Jio / VI) and category (CDR / IPDR / IP Dump), then select or drag in **multiple** `.csv`/`.xlsx`/`.txt` files. Files are sent one per request in sequence, with per-file progress, row counts and errors. Failed files stay in the list so you can retry them. |
-| [src/services/api.ts](frontend/src/services/api.ts) | `uploadTelecomFile(caseId, fileType, operator, files[])` and `queryLocalAgent(caseId, prompt)`. Base URL is `http://localhost:8001/api/v1`. |
+| [src/components/FileUploadModal.tsx](frontend/src/components/FileUploadModal.tsx) | Upload dialog. Pick the data source (Suspect Mobile / Tower Dump), the operator (Airtel / Jio / VI) and the category (CDR / IPDR / GPRS), then select or drag in **multiple** `.csv`/`.xlsx`/`.txt` files. Files are sent one per request in sequence, with per-file progress, row counts and errors. Failed files stay in the list so you can retry them. |
+| [src/services/api.ts](frontend/src/services/api.ts) | `uploadTelecomFile(caseId, fileType, operator, sourceType, files[])` and `queryLocalAgent(caseId, prompt)`. Base URL is `http://localhost:8001/api/v1`. |
 | [src/types/forensic.ts](frontend/src/types/forensic.ts) | `OperatorType`, `FileCategory`, `UploadResponse`, `UploadFileResult`, `AgentQueryResult`, `ForensicRecord`. |
 | [nginx.conf](frontend/nginx.conf) | Sends unknown paths to `index.html` (SPA routing) and proxies `/api/` to `backend_api:8001`. |
 | [vite.config.ts](frontend/vite.config.ts) | Dev server on port 3000, proxying `/api` to `localhost:8001`. |
@@ -301,16 +306,20 @@ React 18 + TypeScript + Vite + Tailwind CSS, with `lucide-react` icons. Cytoscap
 
 ### ClickHouse: `forensic_logs` database ([scripts/clickhouse-init.sql](scripts/clickhouse-init.sql))
 
-All tables use `MergeTree`, are partitioned by month (`toYYYYMM`) of their main timestamp, and have **`TTL <timestamp> + INTERVAL 15 DAY DELETE`**. ClickHouse deletes records 15 days after the event time, not 15 days after upload.
+All tables use `MergeTree` and are partitioned by month (`toYYYYMM`) of their main timestamp. `cdr_records`, `ipdr_records` and `gprs_records` have **`TTL ingested_at + INTERVAL 15 DAY DELETE`**: records are deleted 15 days after **upload**, not 15 days after the event. Operator data is usually older than 15 days when it arrives.
+
+**Suspect mobile and tower dump data share these tables.** `source_type` tells them apart: `'MOBILE'` for records requested for one suspect number, `'DUMP'` for a tower dump (all numbers on a cell ID). All fields are otherwise the same.
 
 | Table | Key columns | Sorting key (index) |
 |---|---|---|
 | `cdr_records` | caller_id, receiver_id, call_timestamp, duration, call_type (Enum8), imei, imsi, cell_id, first_cgi, last_cgi, operator, circle | `(case_id, caller_id, imei, call_timestamp)` |
 | `ipdr_records` | msisdn, private_ip, public_ip (IPv4), public_ip_v6, public_port, dest_ip (IPv4), dest_ip_v6, dest_port, session_start/end, upload/download_bytes, imei, imsi, cell_id | `(case_id, dest_ip, session_start, public_ip, msisdn)` |
 | `gprs_records` | msisdn, ipv4, ipv6, translated_ip/port, destination_ip/port, session_start/end, download/upload/total_bytes, imei, imsi, cgi, roaming_circle, network_type | `(case_id, msisdn, session_start, imei)` |
-| `tower_dump_records` | cell_id, msisdn, imei, imsi, connection_time, duration | `(case_id, cell_id, connection_time, msisdn)` |
+| `tower_dump_records` | *legacy, no longer written to:* tower dumps now go to the three tables above | `(case_id, cell_id, connection_time, msisdn)` |
 
-Every table also has `case_id`, `operator` (LowCardinality) and `file_id` (the source filename) for traceability.
+The three record tables also have `case_id`, `operator` (`AIRTEL` / `JIO` / `VI`), `source_type` (`MOBILE` / `DUMP`), `file_id` (the source filename) and `ingested_at` (upload time) for traceability.
+
+Schema changes reach an existing volume through [backend/app/core/schema.py](backend/app/core/schema.py), which runs on backend startup. Keep it and `clickhouse-init.sql` in step.
 
 ### PostgreSQL + PostGIS: `forensic_db` ([01-init-postgis.sql](docker/postgres/init-scripts/01-init-postgis.sql))
 
@@ -336,13 +345,14 @@ Base path: `/api/v1`. Full interactive docs are at `/docs` while the backend is 
 |---|---|---|
 | `case_id` | yes | Case to attach the records to |
 | `file_type` | yes | `CDR`, `IPDR` or `GPRS` (case-insensitive) |
-| `operator` | no | Default `UNKNOWN`. Used when the file has no operator column |
+| `operator` | no | Default `UNKNOWN`. Stored as the provider of every record (`AIRTEL`, `JIO`, `VI`) |
+| `source_type` | no | `MOBILE` (default, suspect number) or `DUMP` (tower dump) |
 | `files` | yes* | One or more files (repeat the field) |
 | `file` | yes* | Older single-file field, still accepted |
 
 ```bash
 curl -X POST http://localhost:8001/api/v1/ingest/upload \
-  -F case_id=CR-DELHI-2026-0089 -F file_type=CDR -F operator=AIRTEL \
+  -F case_id=CR-DELHI-2026-0089 -F file_type=CDR -F operator=AIRTEL -F source_type=DUMP \
   -F files=@airtel_cdr_1.csv -F files=@airtel_cdr_2.xlsx
 ```
 
@@ -439,13 +449,13 @@ cd frontend && npx tsc --noEmit && npm run build
 The design documents describe the finished platform. These items are where the code differs today, or are bugs worth knowing about:
 
 **Bugs**
-- **IPDR table name typo.** [scripts/clickhouse-init.sql](scripts/clickhouse-init.sql) creates `forensic_logsipdr_records` (the `.` is missing), but ingestion inserts into `forensic_logs.ipdr_records`. On a fresh database, **IPDR uploads will fail** until the script is fixed and the table recreated.
-- **"IP Dump" category mismatch.** The upload dialog sends `IPDUMP`, but the backend only accepts `CDR`, `IPDR` and `GPRS`, so IP Dump uploads are rejected.
-- **SQL guard allow-list is missing `gprs_records`**, so the AI agent cannot query GPRS data. The agent's system prompt doesn't describe that table either.
+- **`caller_id` means different things per operator.** Airtel and VI CDRs put the target (the number the report is about) in `caller_id`, whatever the call direction. Jio puts the calling party there, so for incoming Jio calls the target is in `receiver_id`. The tower-dump matrix reads `caller_id`, so it can miss Jio numbers that only received calls.
+- **Phone numbers are not normalised.** The same number can appear as `9896846104`, `919896846104` or `09718268559`, depending on operator and file type.
+- **Large IPDR files are slow.** A 59,000-row VI IPDR file took 1–4 minutes in testing, because the parsers loop over rows in Python (`iterrows`, per-row `.at`).
+- Older installs may still have an empty table named `forensic_logsipdr_records` (from an old typo in the init script). It is unused and safe to drop.
 - **Ollama env var name.** `docker-compose.yml` sets `OLLAMA_BASE_URL`, but the code reads `OLLAMA_HOST`. It works only because the default value happens to be the same.
 
 **Not implemented yet**
-- No ingestion path for **tower dumps**, although the matrix analytics query reads `tower_dump_records`.
 - Postgres tables (cases, users, SDR, towers, audit) are created but unused: no login/RBAC, case management, SDR lookup or audit logging.
 - Link graph (Cytoscape) and GIS map (Leaflet) tabs are placeholders. The data grid is a plain table, not virtualised.
 - No PDF/Excel export, no LangGraph multi-step agent, and no separate read-only (`analyst_readonly`) ClickHouse user for the agent.

@@ -99,7 +99,8 @@ def parse_cdr_to_dataset(filepath):
     if not valid_rows:
         raise ValueError("No valid data rows found after parsing.")
         
-    df = pd.DataFrame(valid_rows)
+    # Drop blank separator lines (e.g. ",,,," above an Airtel footer)
+    df = pd.DataFrame(valid_rows).dropna(how="all")
     
     for col in df.columns:
         df[col] = df[col].astype(str).str.strip().str.strip("'")
@@ -114,12 +115,15 @@ def parse_cdr_to_dataset(filepath):
         'duration': ['dur(s)', 'call duration', 'duration in sec', 'duration', 'dur'],
         'imei': ['imei'],
         'imsi': ['imsi'],
-        'first_cgi': ['first cgi', 'first cell global id', 'first bts location'],
+        'first_cgi': ['first cgi', 'first cell global id', 'first cell id', 'first bts location'],
         'last_cgi': ['last cgi', 'last cell id', 'last cell global id', 'last bts location'],
-        'cell_id': ['first cgi lat/long', 'first cell id-name/location', 'first cell id', 'cell id', 'cell_id', 'cgi', 'cell'],
+        # The serving cell must be the CGI itself (not "First CGI Lat/Long"):
+        # tower-dump analytics match records on it.
+        'cell_id': ['first cgi', 'first cell global id', 'first cell id', 'cell id', 'cell_id', 'cgi', 'cell'],
         'circle': ['roaming circle name', 'roaming network/circle', 'roam nw', 'roaming circle', 'circle'],
         'operator': ['operator', 'network', 'roam nw', 'circle'],
-        'raw_call_type': ['call type', 'call_type', 'service type', 'service_type', 'toc']
+        'raw_call_type': ['call type', 'call_type'],
+        'raw_service_type': ['service type', 'service_type'],
     }
     
     std_df = pd.DataFrame()
@@ -147,7 +151,45 @@ def parse_cdr_to_dataset(filepath):
     # 3. STANDARDIZE CALL TYPE (VOICE_IN, VOICE_OUT, SMS_IN, SMS_OUT, etc.)
     # =========================================================================
     
+    def classify_call_type(raw_type, service_type):
+        """Classify from the call-type column (Airtel IN/OUT/SMO/SMT, Jio
+        a_in/a_out/A2P_SMSIN/P2POUT, VI Incoming/Outgoing) plus the service-type
+        column (Voice/SMS). Returns None when the columns don't say."""
+        ct = str(raw_type).strip().upper() if pd.notna(raw_type) else ""
+        st = str(service_type).strip().upper() if pd.notna(service_type) else ""
+        if ct in ("", "NAN", "NONE", "-"):
+            ct = ""
+        if not ct and not st:
+            return None
+
+        is_sms = (
+            "SMS" in ct or ct in ("SMO", "SMT") or ct.startswith(("A2P", "P2P")) or "SMS" in st
+        )
+        is_data = any(k in ct or k in st for k in ("GPRS", "DATA"))
+        # Check OUT before IN: "OUTGOING" contains "IN".
+        if "OUT" in ct or ct in ("SMO", "MOC"):
+            direction = "OUT"
+        elif "IN" in ct or ct in ("SMT", "MTC"):
+            direction = "IN"
+        else:
+            direction = None
+
+        if is_sms:
+            return "SMS_OUT" if direction == "OUT" else "SMS_IN"
+        if is_data:
+            return "DATA"
+        if direction:
+            return f"VOICE_{direction}"
+        return None
+
     def map_call_type_string(row_idx):
+        from_columns = classify_call_type(
+            std_df['raw_call_type'].iat[row_idx], std_df['raw_service_type'].iat[row_idx]
+        )
+        if from_columns:
+            return from_columns
+
+        # Fallback for layouts without call-type columns: scan the whole row.
         row = df.iloc[row_idx]
         row_str = " ".join([str(val).upper() for val in row.values if pd.notna(val)])
         
@@ -345,7 +387,8 @@ def parse_ipdr_to_dataset(filepath):
     if not valid_rows:
         raise ValueError("No valid data rows found after parsing.")
 
-    df = pd.DataFrame(valid_rows)
+    # Drop blank separator lines (e.g. ",,,," above an Airtel footer)
+    df = pd.DataFrame(valid_rows).dropna(how="all")
     for col in df.columns:
         df[col] = df[col].astype(str).str.strip().str.strip("'")
 
@@ -430,11 +473,18 @@ def parse_ipdr_to_dataset(filepath):
 
     for std_col, variations in column_mappings.items():
         found_col = None
+        # Exact matches first, so e.g. Airtel's "CGI" wins over "CGI Latitude"
         for var in variations:
-            matches = [i for i, c in enumerate(orig_cols_lower) if var in c]
+            matches = [i for i, c in enumerate(orig_cols_lower) if c == var]
             if matches:
                 found_col = orig_cols[matches[0]]
                 break
+        if not found_col:
+            for var in variations:
+                matches = [i for i, c in enumerate(orig_cols_lower) if var in c]
+                if matches:
+                    found_col = orig_cols[matches[0]]
+                    break
         std_df[std_col] = df[found_col] if found_col else None
 
     # Fallback logic for IPv6 embedded in IP address columns (e.g. Jio)
@@ -475,7 +525,9 @@ def parse_ipdr_to_dataset(filepath):
         (
             orig_cols[i]
             for i, c in enumerate(orig_cols_lower)
-            if "session start time" in c or "session_start_time" in c
+            if "session start time" in c
+            or "session_start_time" in c
+            or "session start date & time" in c
         ),
         None,
     )
@@ -517,7 +569,9 @@ def parse_ipdr_to_dataset(filepath):
         (
             orig_cols[i]
             for i, c in enumerate(orig_cols_lower)
-            if "session end time" in c or "session_end_time" in c
+            if "session end time" in c
+            or "session_end_time" in c
+            or "session end date & time" in c
         ),
         None,
     )
@@ -716,7 +770,8 @@ def parse_gprs_to_dataset(filepath):
     if not valid_rows:
         raise ValueError("No valid data rows found after parsing.")
 
-    df = pd.DataFrame(valid_rows)
+    # Drop blank separator lines (e.g. ",,,," above an Airtel footer)
+    df = pd.DataFrame(valid_rows).dropna(how="all")
     for col in df.columns:
         df[col] = df[col].astype(str).str.strip().str.strip("'")
 
@@ -744,8 +799,8 @@ def parse_gprs_to_dataset(filepath):
             "ip",
             "pdp address",
         ],
-        "translated_ip": ["translated ip address", "translated ip"],
-        "translated_port": ["translated port"],
+        "translated_ip": ["translated ip address", "translated ip", "public ip address"],
+        "translated_port": ["translated port", "public ip port"],
         "destination_ip": [
             "destination ip address",
             "destination ip",
@@ -769,7 +824,14 @@ def parse_gprs_to_dataset(filepath):
         "total_bytes": ["total vol", "total volume", "total_vol"],
         "imei": ["imei", "source mac-id address", "mac-id"],
         "imsi": ["imsi"],
-        "cgi": ["cgi", "first cell id", "cell_id", "cell id", "first cgi"],
+        "cgi": [
+            "cgi",
+            "first cell global id",
+            "first cell id",
+            "cell_id",
+            "cell id",
+            "first cgi",
+        ],
         "roaming_circle": ["roaming circle", "home circle", "circle"],
         "network_type": ["2g/4g/5g", "sim type", "rat type", "technology"],
     }
@@ -795,6 +857,11 @@ def parse_gprs_to_dataset(filepath):
 
         std_df[std_col] = df[found_col] if found_col else None
 
+    # VI names the radio technology "RAT". Matched exactly only: as a substring
+    # "rat" would hit columns such as "Call Duration".
+    if std_df["network_type"].isna().all() and "rat" in orig_cols_lower:
+        std_df["network_type"] = df[orig_cols[orig_cols_lower.index("rat")]]
+
     # Separating IPv4 and IPv6 addresses dynamically
     std_df["ipv4"] = None
     std_df["ipv6"] = None
@@ -805,6 +872,12 @@ def parse_gprs_to_dataset(filepath):
             std_df.at[idx, "ipv6"] = ip_val
         elif "." in ip_val:
             std_df.at[idx, "ipv4"] = ip_val
+
+    # Airtel gives the IPv6 address in a separate column named just "IP"
+    if "ip" in orig_cols_lower:
+        v6_col = df[orig_cols[orig_cols_lower.index("ip")]]
+        has_v6 = v6_col.astype(str).str.contains(":", regex=False) & std_df["ipv6"].isna()
+        std_df.loc[has_v6, "ipv6"] = v6_col[has_v6]
 
     # =========================================================================
     # 4. TIMESTAMPS & DURATION HANDLING
@@ -873,6 +946,33 @@ def parse_gprs_to_dataset(filepath):
     else:
         std_df["session_end"] = None
 
+    # VI layout: "Call date" + "Call Initiation Time" + "Call Duration" (sec),
+    # with no session start/end columns.
+    if start_time_col is None:
+        call_date_col = next(
+            (orig_cols[i] for i, c in enumerate(orig_cols_lower) if c == "call date"),
+            None,
+        )
+        call_time_col = next(
+            (orig_cols[i] for i, c in enumerate(orig_cols_lower) if "initiation time" in c),
+            None,
+        )
+        call_dur_col = next(
+            (orig_cols[i] for i, c in enumerate(orig_cols_lower) if c == "call duration"),
+            None,
+        )
+        if call_date_col and call_time_col:
+            std_df["session_start"] = pd.to_datetime(
+                df[call_date_col] + " " + df[call_time_col],
+                errors="coerce",
+                dayfirst=True,
+            )
+            if call_dur_col and end_time_col is None:
+                seconds = pd.to_numeric(df[call_dur_col], errors="coerce").fillna(0)
+                std_df["session_end"] = std_df["session_start"] + pd.to_timedelta(
+                    seconds, unit="s"
+                )
+
     # Numeric cast for volume metrics
     for vol_col in ["download_bytes", "upload_bytes", "total_bytes"]:
         if vol_col in std_df.columns:
@@ -881,6 +981,12 @@ def parse_gprs_to_dataset(filepath):
                 .fillna(0)
                 .astype("uint64")
             )
+
+    # Jio and VI give no total volume column: derive it
+    no_total = std_df["total_bytes"] == 0
+    std_df.loc[no_total, "total_bytes"] = (
+        std_df.loc[no_total, "download_bytes"] + std_df.loc[no_total, "upload_bytes"]
+    )
 
     final_cols = [
         "msisdn",
