@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
@@ -9,7 +11,17 @@ from app.api import ingestion, analytics, agent
 async def lifespan(app: FastAPI):
     # Initialize async database connection pools on startup
     await init_postgres_pool()
+
+    # Warm up the local LLM in the background: on CPU this takes ~2 min, and
+    # the API must be able to serve ingestion requests in the meantime.
+    warmup_task = None
+    if settings.OLLAMA_WARMUP_ON_STARTUP:
+        warmup_task = asyncio.create_task(agent.warm_up_ollama())
+
     yield
+
+    if warmup_task and not warmup_task.done():
+        warmup_task.cancel()
 
 app = FastAPI(
     title=settings.PROJECT_NAME,

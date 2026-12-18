@@ -6,13 +6,13 @@ export async function uploadTelecomFile(
   caseId: string,
   fileType: string,
   operator: string,
-  file: File
+  files: File[]
 ): Promise<UploadResponse> {
   const formData = new FormData();
   formData.append('case_id', caseId);
   formData.append('file_type', fileType);
   formData.append('operator', operator);
-  formData.append('file', file);
+  files.forEach((f) => formData.append('files', f));
 
   const response = await fetch(`${API_BASE_URL}/ingest/upload`, {
     method: 'POST',

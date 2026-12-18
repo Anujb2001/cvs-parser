@@ -1,3 +1,4 @@
+import logging
 import re
 import httpx
 from fastapi import APIRouter, HTTPException
@@ -7,6 +8,8 @@ from pydantic_settings import BaseSettings
 from app.core.config import settings
 from app.core.security import sanitize_and_validate_sql
 from app.core.database import get_clickhouse_client
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -95,6 +98,40 @@ CRITICAL RULES:
    - `tower_dump_records`: `case_id`, `cell_id`, `connection_time`, `msisdn`
 """
 
+def _ollama_payload(prompt: str, num_predict: int) -> dict:
+    """Request body for Ollama /api/generate.
+
+    The warm-up and real queries must share the same model, system prompt and
+    options: Ollama then reuses the already-evaluated system-prompt tokens
+    (prefix cache) instead of re-reading ~1k tokens on the CPU.
+    """
+    return {
+        "model": settings.OLLAMA_MODEL,
+        "system": SYSTEM_PROMPT,
+        "prompt": prompt,
+        "stream": False,
+        "keep_alive": settings.OLLAMA_KEEP_ALIVE,
+        "options": {
+            "temperature": 0.0,  # Zero temperature for deterministic SQL outputs
+            "num_predict": num_predict,
+        },
+    }
+
+
+async def warm_up_ollama() -> None:
+    """Load the model into RAM and cache the system prompt. Never raises."""
+    try:
+        async with httpx.AsyncClient(timeout=settings.OLLAMA_TIMEOUT_SECONDS) as client:
+            response = await client.post(
+                f"{settings.OLLAMA_HOST}/api/generate",
+                json=_ollama_payload("Case ID: WARMUP\nOfficer Question: count CDR rows", 1),
+            )
+            response.raise_for_status()
+        logger.info("Ollama warm-up complete: %s is loaded", settings.OLLAMA_MODEL)
+    except Exception as e:  # Warm-up is best effort; the first query will load the model instead
+        logger.warning("Ollama warm-up failed (%s): %s", type(e).__name__, e)
+
+
 def extract_sql_from_response(raw_response: str) -> str:
     """Extracts clean SQL from potential markdown code fences or raw text."""
     # Search for sql code blocks
@@ -111,19 +148,11 @@ async def execute_agent_query(req: AgentQueryRequest):
     formatted_user_prompt = f"Case ID: {req.case_id}\nOfficer Question: {req.prompt}"
 
     # 1. Call Local Ollama Container
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    async with httpx.AsyncClient(timeout=settings.OLLAMA_TIMEOUT_SECONDS) as client:
         try:
             response = await client.post(
                 f"{settings.OLLAMA_HOST}/api/generate",
-                json={
-                    "model": settings.OLLAMA_MODEL,
-                    "system": SYSTEM_PROMPT,
-                    "prompt": formatted_user_prompt,
-                    "stream": False,
-                    "options": {
-                        "temperature": 0.0  # Zero temperature for deterministic SQL outputs
-                    }
-                }
+                json=_ollama_payload(formatted_user_prompt, settings.OLLAMA_NUM_PREDICT),
             )
             response.raise_for_status()
             raw_llm_response = response.json().get("response", "")
