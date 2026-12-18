@@ -10,7 +10,7 @@ interface Props {
 
 type FileStatus =
   | { state: 'uploading' }
-  | { state: 'done'; rows: number }
+  | { state: 'done'; rows: number; located?: number }
   | { state: 'error'; error: string };
 
 const ACCEPTED_EXTENSIONS = /\.(csv|xlsx|txt)$/i;
@@ -89,7 +89,9 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
         const res = await uploadTelecomFile(currentCaseId, fileType, operator, sourceType, [file]);
         totalRows += res.rows_ingested;
         succeeded.push(file);
-        setFileStatus((prev) => ({ ...prev, [key]: { state: 'done', rows: res.rows_ingested } }));
+        const loc = res.files[0]?.located;
+        const located = loc ? loc.from_file + loc.from_tower_db : undefined;
+        setFileStatus((prev) => ({ ...prev, [key]: { state: 'done', rows: res.rows_ingested, located } }));
       } catch (err: any) {
         setFileStatus((prev) => ({
           ...prev,
@@ -258,7 +260,10 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
                       <p className="text-xs text-slate-500">
                         {(f.size / (1024 * 1024)).toFixed(2)} MB
                         {st?.state === 'done' && (
-                          <span className="text-emerald-400"> · {st.rows.toLocaleString()} rows</span>
+                          <span className="text-emerald-400">
+                            {' '}· {st.rows.toLocaleString()} rows
+                            {st.located !== undefined && ` · ${st.located.toLocaleString()} with tower location`}
+                          </span>
                         )}
                         {st?.state === 'error' && <span className="text-rose-400"> · {st.error}</span>}
                       </p>

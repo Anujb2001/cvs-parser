@@ -124,6 +124,8 @@ def parse_cdr_to_dataset(filepath):
         'operator': ['operator', 'network', 'roam nw', 'circle'],
         'raw_call_type': ['call type', 'call_type'],
         'raw_service_type': ['service type', 'service_type'],
+        # Airtel: "28.606533/76.974095" for the first cell
+        'cgi_latlong': ['first cgi lat/long'],
     }
     
     std_df = pd.DataFrame()
@@ -233,11 +235,20 @@ def parse_cdr_to_dataset(filepath):
         
     if 'duration' in std_df.columns:
         std_df['duration'] = pd.to_numeric(std_df['duration'], errors='coerce')
+
+    latlong = std_df['cgi_latlong'].astype(str).str.split('/', n=1, expand=True)
+    if latlong.shape[1] == 2:
+        std_df['latitude'] = pd.to_numeric(latlong[0], errors='coerce')
+        std_df['longitude'] = pd.to_numeric(latlong[1], errors='coerce')
+    else:
+        std_df['latitude'] = None
+        std_df['longitude'] = None
         
     # Full 12-column dataset matching ClickHouse requirements
     final_columns = [
         'caller_id', 'receiver_id', 'call_timestamp', 
-        'duration', 'call_type', 'imei', 'imsi', 'first_cgi', 'last_cgi', 'cell_id', 'circle', 'operator'
+        'duration', 'call_type', 'imei', 'imsi', 'first_cgi', 'last_cgi', 'cell_id', 'circle', 'operator',
+        'latitude', 'longitude',
     ]
     
     return std_df[final_columns]
@@ -467,6 +478,8 @@ def parse_ipdr_to_dataset(filepath):
             "roaming_circle",
             "home_circle",
         ],
+        "latitude": ["cgi latitude"],
+        "longitude": ["cgi longitude"],
     }
 
     std_df = pd.DataFrame()
@@ -626,6 +639,8 @@ def parse_ipdr_to_dataset(filepath):
         "imsi",
         "cell_id",
         "operator",
+        "latitude",
+        "longitude",
     ]
 
     for col in final_columns:
@@ -834,6 +849,8 @@ def parse_gprs_to_dataset(filepath):
         ],
         "roaming_circle": ["roaming circle", "home circle", "circle"],
         "network_type": ["2g/4g/5g", "sim type", "rat type", "technology"],
+        "latitude": ["cgi latitude"],
+        "longitude": ["cgi longitude"],
     }
 
     std_df = pd.DataFrame()
@@ -1006,6 +1023,8 @@ def parse_gprs_to_dataset(filepath):
         "cgi",
         "roaming_circle",
         "network_type",
+        "latitude",
+        "longitude",
     ]
 
     return std_df[final_cols]
