@@ -64,3 +64,4 @@ Thumbs.db
 # Exclude local raw CSV/data files if they contain dummy or heavy testing data
 data/
 *.csv
+sampledata/

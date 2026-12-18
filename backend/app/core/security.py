@@ -2,7 +2,7 @@ import sqlglot
 import sqlglot.expressions as exp
 from typing import Tuple, Optional
 
-ALLOWED_TABLES = {"cdr_records", "ipdr_records", "tower_dump_records", "cell_towers", "sdr_subscribers"}
+ALLOWED_TABLES = {"cdr_records", "ipdr_records", "gprs_records", "tower_dump_records", "cell_towers", "sdr_subscribers"}
 FORBIDDEN_FUNCTIONS = {"file", "url", "s3", "remote", "eval"}
 
 def sanitize_and_validate_sql(raw_sql: str) -> Tuple[bool, str, Optional[str]]:

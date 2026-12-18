@@ -51,11 +51,23 @@ def sanitize_ipv6(ip_str: str):
     return None
 
 
+CALL_TYPE_CODES = {
+    "VOICE_IN": 1,
+    "VOICE_OUT": 2,
+    "SMS_IN": 3,
+    "SMS_OUT": 4,
+    "DATA": 5,
+    "ROAMING": 6,
+}
+
+
 def map_call_type_enum(val) -> int:
     """Maps call type strings to ClickHouse Enum8 numbers."""
     if pd.isna(val) or not str(val).strip():
         return 1
     val_upper = str(val).upper().strip()
+    if val_upper in CALL_TYPE_CODES:
+        return CALL_TYPE_CODES[val_upper]
 
     # 1: Incoming Voice, 2: Outgoing Voice, 3: Incoming SMS, 4: Outgoing SMS, 5: Data, 6: Roaming
     if any(k in val_upper for k in ["SMS_IN", "SMSIN", "INCOMING SMS", "SMT"]):
@@ -77,12 +89,22 @@ def map_call_type_enum(val) -> int:
 
 SUPPORTED_FILE_TYPES = ["CDR", "IPDR", "GPRS"]
 
+# Placeholder for non-Nullable IPv4 columns when a record has no IPv4 address
+NO_IPV4 = "0.0.0.0"
+
+# Where the records came from. Both kinds go into the same tables:
+#   MOBILE: data requested for one suspect number (MSISDN)
+#   DUMP:   tower dump, i.e. every number seen on a cell ID in a time window
+SUPPORTED_SOURCE_TYPES = ["MOBILE", "DUMP"]
+
 
 @router.post("/upload")
 async def upload_telecom_dump(
     case_id: str = Form(...),
     file_type: str = Form(...),  # Expected: 'CDR', 'IPDR', 'GPRS'
     operator: str = Form("UNKNOWN"),
+    source_type: str = Form("MOBILE"),  # 'MOBILE' (suspect number) or 'DUMP'
+
     files: Optional[List[UploadFile]] = File(None),
     file: Optional[UploadFile] = File(None),  # legacy single-file field
 ):
@@ -98,6 +120,14 @@ async def upload_telecom_dump(
             detail="Invalid file_type provided. Supported types: 'CDR', 'IPDR', 'GPRS'.",
         )
 
+    st_upper = source_type.upper().strip()
+    if st_upper not in SUPPORTED_SOURCE_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid source_type provided. Supported types: 'MOBILE', 'DUMP'.",
+        )
+    operator = operator.upper().strip() or "UNKNOWN"
+
     uploads = list(files or [])
     if file is not None:
         uploads.append(file)
@@ -109,7 +139,9 @@ async def upload_telecom_dump(
         filename = upload.filename or "unnamed"
         try:
             contents = await upload.read()
-            rows = _ingest_file(case_id, ft_upper, operator, filename, contents)
+            rows = _ingest_file(
+                case_id, ft_upper, st_upper, operator, filename, contents
+            )
             results.append(
                 {"filename": filename, "status": "SUCCESS", "rows_ingested": rows}
             )
@@ -130,6 +162,7 @@ async def upload_telecom_dump(
         "status": "SUCCESS" if len(succeeded) == len(results) else "PARTIAL",
         "case_id": case_id,
         "file_type": ft_upper,
+        "source_type": st_upper,
         # Kept for single-file clients: first filename / total rows.
         "filename": results[0]["filename"],
         "rows_ingested": total_rows,
@@ -138,7 +171,12 @@ async def upload_telecom_dump(
 
 
 def _ingest_file(
-    case_id: str, ft_upper: str, operator: str, filename: str, contents: bytes
+    case_id: str,
+    ft_upper: str,
+    source_type: str,
+    operator: str,
+    filename: str,
+    contents: bytes,
 ) -> int:
     """Parse one file and insert it into ClickHouse. Returns rows ingested."""
     if not contents:
@@ -191,11 +229,13 @@ def _ingest_file(
         [
             pl.lit(case_id).alias("case_id"),
             pl.lit(filename).alias("file_id"),
+            pl.lit(source_type).alias("source_type"),
+            # The provider chosen at upload. Operator files have no provider
+            # column: what the parsers find under "operator" is circle text
+            # such as "HARYANA" or "ROAM".
+            pl.lit(operator).alias("operator"),
         ]
     )
-
-    if "operator" not in pl_df.columns or pl_df["operator"].is_null().all():
-        pl_df = pl_df.with_columns(pl.lit(operator).alias("operator"))
 
     # 3. Target Table Selection and Schema Normalization
     if ft_upper == "CDR":
@@ -213,6 +253,7 @@ def _ingest_file(
             "first_cgi",
             "last_cgi",
             "operator",
+            "source_type",
             "circle",
             "file_id",
         ]
@@ -237,6 +278,7 @@ def _ingest_file(
             "imsi",
             "cell_id",
             "operator",
+            "source_type",
             "file_id",
         ]
 
@@ -261,6 +303,7 @@ def _ingest_file(
             "cgi",
             "roaming_circle",
             "operator",
+            "source_type",
             "network_type",
             "file_id",
         ]
@@ -279,7 +322,14 @@ def _ingest_file(
 
     pl_df = pl_df.with_columns(
         pl.col(dt_target_col)
-        .str.to_datetime(format="%d-%m-%Y %H:%M:%S", strict=False)
+        # Parsers already return datetimes; the string cast above renders
+        # them as "2026-07-07 13:00:51.000000", so try that format first.
+        .str.to_datetime(format="%Y-%m-%d %H:%M:%S%.f", strict=False)
+        .fill_null(
+            pl.col(dt_target_col).str.to_datetime(
+                format="%d-%m-%Y %H:%M:%S", strict=False
+            )
+        )
         .fill_null(
             pl.col(dt_target_col).str.to_datetime(
                 format="%d/%m/%Y %H:%M:%S", strict=False
@@ -307,7 +357,14 @@ def _ingest_file(
     if ft_upper in ["IPDR", "GPRS"] and "session_end" in pl_df.columns:
         pl_df = pl_df.with_columns(
             pl.col("session_end")
-            .str.to_datetime(format="%d-%m-%Y %H:%M:%S", strict=False)
+            # Parsers already return datetimes; the string cast above renders
+            # them as "2026-07-07 13:00:51.000000", so try that format first.
+            .str.to_datetime(format="%Y-%m-%d %H:%M:%S%.f", strict=False)
+            .fill_null(
+                pl.col("session_end").str.to_datetime(
+                    format="%d-%m-%Y %H:%M:%S", strict=False
+                )
+            )
             .fill_null(
                 pl.col("session_end").str.to_datetime(
                     format="%d/%m/%Y %H:%M:%S", strict=False
@@ -332,6 +389,17 @@ def _ingest_file(
             .alias("session_end")
         )
 
+    # Operator timestamps are IST wall-clock times. Mark them as such: the
+    # ClickHouse driver reads naive datetimes as UTC, which would shift every
+    # record by +5:30 in the DateTime('Asia/Kolkata') columns.
+    pl_df = pl_df.with_columns(
+        [
+            pl.col(c).dt.replace_time_zone("Asia/Kolkata")
+            for c in (dt_target_col, "session_end")
+            if c in pl_df.columns and pl_df.schema[c] == pl.Datetime
+        ]
+    )
+
     # Convert to Pandas DataFrame for strict type coercions
     pandas_df = pl_df.to_pandas()
 
@@ -350,8 +418,14 @@ def _ingest_file(
         pandas_df["circle"] = pandas_df["circle"].fillna("").astype(str)
 
     elif ft_upper == "IPDR":
-        pandas_df["public_ip"] = pandas_df["public_ip"].apply(sanitize_ipv4)
-        pandas_df["dest_ip"] = pandas_df["dest_ip"].apply(sanitize_ipv4)
+        # public_ip / dest_ip are non-Nullable IPv4 in the sorting key, so
+        # "no IPv4" (missing, or an IPv6-only session) is stored as 0.0.0.0.
+        pandas_df["public_ip"] = (
+            pandas_df["public_ip"].apply(sanitize_ipv4).fillna(NO_IPV4)
+        )
+        pandas_df["dest_ip"] = (
+            pandas_df["dest_ip"].apply(sanitize_ipv4).fillna(NO_IPV4)
+        )
         pandas_df["public_ip_v6"] = pandas_df["public_ip_v6"].apply(
             sanitize_ipv6
         )
@@ -428,7 +502,6 @@ def _ingest_file(
         "public_ip_v6",
         "dest_ip",
         "dest_ip_v6",
-        "private_ip",
     ]
 
     for col in pandas_df.columns:

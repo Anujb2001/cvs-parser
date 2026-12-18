@@ -13,30 +13,51 @@ class MatrixQueryRequest(BaseModel):
 
 @router.post("/matrix")
 async def tower_dump_matrix_intersect(req: MatrixQueryRequest):
-    """Finds common mobile numbers present across specified cell towers during crime window."""
+    """Finds common mobile numbers present across specified cell towers during crime window.
+
+    Tower dumps are stored with source_type = 'DUMP' in the same CDR, IPDR and
+    GPRS tables as suspect-mobile data, so all three are searched.
+    """
     ch_client = get_clickhouse_client()
-    
+
+    # Operators differ in the case of hex cell IDs (Jio): compare lower-case.
+    cell_ids = sorted({c.strip().lower() for c in req.cell_ids if c.strip()})
+    if not cell_ids:
+        raise HTTPException(status_code=400, detail="Provide at least one cell ID.")
+
     query = """
-        SELECT msisdn, COUNT(DISTINCT cell_id) as towers_matched, groupArray(cell_id) as tower_list
-        FROM forensic_logs.tower_dump_records
-        WHERE case_id = {case_id:String}
-          AND cell_id IN {cell_ids:Array(String)}
-          AND connection_time BETWEEN {time_start:DateTime} AND {time_end:DateTime}
+        SELECT msisdn, COUNT(DISTINCT cell) AS towers_matched, groupUniqArray(cell) AS tower_list
+        FROM (
+            SELECT caller_id AS msisdn, lower(cell_id) AS cell, call_timestamp AS seen_at
+            FROM forensic_logs.cdr_records
+            WHERE case_id = {case_id:String} AND source_type = 'DUMP'
+            UNION ALL
+            SELECT msisdn, lower(cell_id) AS cell, session_start AS seen_at
+            FROM forensic_logs.ipdr_records
+            WHERE case_id = {case_id:String} AND source_type = 'DUMP'
+            UNION ALL
+            SELECT msisdn, lower(cgi) AS cell, session_start AS seen_at
+            FROM forensic_logs.gprs_records
+            WHERE case_id = {case_id:String} AND source_type = 'DUMP'
+        )
+        WHERE cell IN {cell_ids:Array(String)}
+          AND seen_at BETWEEN {time_start:DateTime} AND {time_end:DateTime}
+          AND msisdn != ''
         GROUP BY msisdn
         HAVING towers_matched = {required_towers:UInt32}
-        ORDER BY towers_matched DESC
+        ORDER BY towers_matched DESC, msisdn
     """
-    
+
     params = {
         "case_id": req.case_id,
-        "cell_ids": req.cell_ids,
+        "cell_ids": cell_ids,
         "time_start": req.time_start,
         "time_end": req.time_end,
-        "required_towers": len(req.cell_ids)
+        "required_towers": len(cell_ids),
     }
-    
+
     result = ch_client.query(query, parameters=params)
-    
+
     return {
         "status": "SUCCESS",
         "matched_count": len(result.result_rows),

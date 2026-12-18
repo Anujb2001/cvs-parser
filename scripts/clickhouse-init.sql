@@ -1,6 +1,6 @@
 CREATE DATABASE IF NOT EXISTS forensic_logs;
 
--- 1. CDR RECORDS (With 15-Day Native TTL Auto-Deletion)
+-- 1. CDR RECORDS (15-day TTL from upload time)
 CREATE TABLE IF NOT EXISTS forensic_logs.cdr_records (
     case_id String,
     caller_id String,
@@ -15,17 +15,17 @@ CREATE TABLE IF NOT EXISTS forensic_logs.cdr_records (
     last_cgi String,
     operator LowCardinality(String),
     circle LowCardinality(String),
-    file_id String
+    source_type LowCardinality(String) DEFAULT 'MOBILE', -- MOBILE (suspect number) | DUMP (tower dump)
+    file_id String,
+    ingested_at DateTime('Asia/Kolkata') DEFAULT now() -- upload time; drives the 15-day retention
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(call_timestamp)
 PRIMARY KEY (case_id, caller_id, imei, call_timestamp)
 ORDER BY (case_id, caller_id, imei, call_timestamp)
-TTL call_timestamp + INTERVAL 15 DAY DELETE;
+TTL ingested_at + INTERVAL 15 DAY DELETE;
 
--- 2. IPDR RECORDS (With 15-Day Native TTL Auto-Deletion)
-USE forensic_logs;
-
-CREATE TABLE IF NOT EXISTS forensic_logsipdr_records (
+-- 2. IPDR RECORDS (15-day TTL from upload time)
+CREATE TABLE IF NOT EXISTS forensic_logs.ipdr_records (
     case_id String,
     msisdn String,
     
@@ -48,14 +48,16 @@ CREATE TABLE IF NOT EXISTS forensic_logsipdr_records (
     imsi String,
     cell_id String,
     operator LowCardinality(String),
-    file_id String
+    source_type LowCardinality(String) DEFAULT 'MOBILE', -- MOBILE (suspect number) | DUMP (tower dump)
+    file_id String,
+    ingested_at DateTime('Asia/Kolkata') DEFAULT now() -- upload time; drives the 15-day retention
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(session_start)
 PRIMARY KEY (case_id, dest_ip, session_start)
 ORDER BY (case_id, dest_ip, session_start, public_ip, msisdn)
-TTL session_start + INTERVAL 15 DAY DELETE;
+TTL ingested_at + INTERVAL 15 DAY DELETE;
 
--- 3. GPRS / MOBILE DATA RECORDS (With 15-Day Native TTL Auto-Deletion)
+-- 3. GPRS / MOBILE DATA RECORDS (15-day TTL from upload time)
 CREATE TABLE IF NOT EXISTS forensic_logs.gprs_records (
     case_id String,
     msisdn String,
@@ -82,14 +84,18 @@ CREATE TABLE IF NOT EXISTS forensic_logs.gprs_records (
     roaming_circle LowCardinality(String),
     operator LowCardinality(String), -- Airtel, Jio, VI
     network_type LowCardinality(String), -- 2G, 3G, 4G, 5G
-    file_id String
+    source_type LowCardinality(String) DEFAULT 'MOBILE', -- MOBILE (suspect number) | DUMP (tower dump)
+    file_id String,
+    ingested_at DateTime('Asia/Kolkata') DEFAULT now() -- upload time; drives the 15-day retention
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(session_start)
 PRIMARY KEY (case_id, msisdn, session_start)
 ORDER BY (case_id, msisdn, session_start, imei)
-TTL session_start + INTERVAL 15 DAY DELETE;
+TTL ingested_at + INTERVAL 15 DAY DELETE;
 
--- 3. TOWER DUMP RECORDS (With 15-Day Native TTL Auto-Deletion)
+-- 4. TOWER DUMP RECORDS (legacy: no longer written to).
+-- Tower dumps are now stored in cdr_records / ipdr_records / gprs_records with
+-- source_type = 'DUMP', next to the suspect-mobile records (source_type = 'MOBILE').
 CREATE TABLE IF NOT EXISTS forensic_logs.tower_dump_records (
     case_id String,
     cell_id String,

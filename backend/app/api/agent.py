@@ -36,6 +36,14 @@ Your job is to convert natural English queries from investigating officers into 
 
 Database Schemas Available:
 
+Every table holds two kinds of records, told apart by the `source_type` column:
+   - 'MOBILE': records requested for one suspect mobile number
+   - 'DUMP':   tower dump, i.e. every number seen on a cell tower (cell ID) in a time window
+When the officer asks about a tower dump / dump data, filter `source_type = 'DUMP'`;
+when they ask about a suspect's own CDR/IPDR/GPRS, filter `source_type = 'MOBILE'`.
+If they don't say, do not filter on `source_type`.
+`operator` is the provider: 'AIRTEL', 'JIO' or 'VI'.
+
 1. `forensic_logs.cdr_records` (Call Detail Records)
    - `case_id` (String)
    - `caller_id` (String) - Calling number/A-party
@@ -50,16 +58,17 @@ Database Schemas Available:
    - `last_cgi` (String) - Cell Global Identity at call end
    - `operator` (LowCardinality(String))
    - `circle` (LowCardinality(String)) - Telecom circle/state region
+   - `source_type` (LowCardinality(String)) - 'MOBILE' or 'DUMP'
    - `file_id` (String)
 
 2. `forensic_logs.ipdr_records` (Internet Protocol Detail Records)
    - `case_id` (String)
    - `msisdn` (String) - Phone number
    - `private_ip` (String) - Stores IPv4 or IPv6 string
-   - `public_ip` (IPv4) - CGNAT public IPv4 address
+   - `public_ip` (IPv4) - CGNAT public IPv4 address ('0.0.0.0' = none)
    - `public_ip_v6` (Nullable(IPv6)) - Public IPv6 address
    - `public_port` (UInt16)
-   - `dest_ip` (IPv4) - Destination IPv4 address
+   - `dest_ip` (IPv4) - Destination IPv4 address ('0.0.0.0' = none, see dest_ip_v6)
    - `dest_ip_v6` (Nullable(IPv6)) - Destination IPv6 address
    - `dest_port` (UInt16)
    - `session_start` (DateTime 'Asia/Kolkata')
@@ -70,17 +79,30 @@ Database Schemas Available:
    - `imsi` (String)
    - `cell_id` (String)
    - `operator` (LowCardinality(String))
+   - `source_type` (LowCardinality(String)) - 'MOBILE' or 'DUMP'
    - `file_id` (String)
 
-3. `forensic_logs.tower_dump_records` (Cell Tower Dump Logs)
+3. `forensic_logs.gprs_records` (GPRS / Mobile Data Sessions)
    - `case_id` (String)
-   - `cell_id` (String)
-   - `msisdn` (String) - Phone number connected to tower
+   - `msisdn` (String) - Phone number
+   - `ipv4` (Nullable(IPv4)) - Assigned IPv4 address
+   - `ipv6` (Nullable(IPv6)) - Assigned IPv6 address
+   - `translated_ip` (Nullable(IPv4)) - CGNAT public IPv4
+   - `translated_port` (UInt16)
+   - `destination_ip` (Nullable(IPv4))
+   - `destination_port` (UInt16)
+   - `session_start` (DateTime 'Asia/Kolkata')
+   - `session_end` (DateTime 'Asia/Kolkata')
+   - `download_bytes` (UInt64)
+   - `upload_bytes` (UInt64)
+   - `total_bytes` (UInt64)
    - `imei` (String)
    - `imsi` (String)
-   - `connection_time` (DateTime 'Asia/Kolkata')
-   - `duration` (UInt32) - Connection duration in seconds
+   - `cgi` (String) - Cell Global Identity / cell ID
+   - `roaming_circle` (LowCardinality(String))
    - `operator` (LowCardinality(String))
+   - `network_type` (LowCardinality(String)) - 2G/4G/5G
+   - `source_type` (LowCardinality(String)) - 'MOBILE' or 'DUMP'
    - `file_id` (String)
 
 CRITICAL RULES:
@@ -95,7 +117,7 @@ CRITICAL RULES:
 5. PERFORMANCE OPTIMIZATION: Order columns in `WHERE` clauses to align with table Primary Keys where possible:
    - `cdr_records`: `case_id`, `caller_id`, `imei`, `call_timestamp`
    - `ipdr_records`: `case_id`, `dest_ip`, `session_start`, `public_ip`, `msisdn`
-   - `tower_dump_records`: `case_id`, `cell_id`, `connection_time`, `msisdn`
+   - `gprs_records`: `case_id`, `msisdn`, `session_start`, `imei`
 """
 
 def _ollama_payload(prompt: str, num_predict: int) -> dict:
