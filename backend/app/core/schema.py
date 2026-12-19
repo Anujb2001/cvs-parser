@@ -33,6 +33,43 @@ LOCATION_COLUMNS = [
     ("longitude", "longitude Nullable(Float64)"),
     ("location_source", "location_source LowCardinality(String) DEFAULT ''"),
 ]
+# Content columns that identify a record within a case. A record whose values
+# match one already stored for the same case is a duplicate and is not
+# inserted again. Upload metadata (file_id, ingested_at) and derived location
+# fields are left out, so the same row from another file still matches.
+# source_type is included: the same call in a tower dump and in the suspect's
+# own CDR is kept in both views.
+RECORD_KEY_COLUMNS = {
+    "cdr_records": [
+        "case_id", "source_type", "operator", "caller_id", "receiver_id",
+        "call_timestamp", "duration", "call_type", "imei", "imsi", "cell_id",
+        "first_cgi", "last_cgi", "circle",
+    ],
+    "ipdr_records": [
+        "case_id", "source_type", "operator", "msisdn", "private_ip", "public_ip",
+        "public_ip_v6", "public_port", "dest_ip", "dest_ip_v6", "dest_port",
+        "session_start", "session_end", "upload_bytes", "download_bytes",
+        "imei", "imsi", "cell_id",
+    ],
+    "gprs_records": [
+        "case_id", "source_type", "operator", "msisdn", "ipv4", "ipv6",
+        "translated_ip", "translated_port", "destination_ip", "destination_port",
+        "session_start", "session_end", "download_bytes", "upload_bytes",
+        "total_bytes", "imei", "imsi", "cgi", "roaming_circle", "network_type",
+    ],
+}
+
+
+def record_hash_column(table: str) -> str:
+    """Column computed by ClickHouse on insert. A tuple is hashed because
+    cityHash64 of separate arguments is NULL when any of them is NULL."""
+    return (
+        "record_hash UInt64 MATERIALIZED cityHash64(tuple("
+        + ", ".join(RECORD_KEY_COLUMNS[table])
+        + "))"
+    )
+
+
 # Retention counts from upload, not from the event: operator data is usually
 # older than 15 days when it arrives and would otherwise be deleted at once.
 RETENTION_TTL = "ingested_at + INTERVAL 15 DAY DELETE"
@@ -63,7 +100,8 @@ CREATE_IPDR_TABLE = f"""
         {INGESTED_AT_COLUMN},
         latitude Nullable(Float64),
         longitude Nullable(Float64),
-        location_source LowCardinality(String) DEFAULT ''
+        location_source LowCardinality(String) DEFAULT '',
+        {record_hash_column("ipdr_records")}
     ) ENGINE = MergeTree()
     PARTITION BY toYYYYMM(session_start)
     PRIMARY KEY (case_id, dest_ip, session_start)
@@ -111,6 +149,12 @@ def _migrate_table(client, table: str, source_type_after: str) -> None:
         if name not in columns:
             client.command(f"ALTER TABLE {DB}.{table} ADD COLUMN {definition}")
             logger.info("%s: added %s", table, name)
+
+    if "record_hash" not in columns:
+        client.command(f"ALTER TABLE {DB}.{table} ADD COLUMN {record_hash_column(table)}")
+        # Store it for existing rows, so duplicate checks don't recompute it
+        client.command(f"ALTER TABLE {DB}.{table} MATERIALIZE COLUMN record_hash")
+        logger.info("%s: added record_hash", table)
 
     if "TTL ingested_at" not in _create_query(client, table):
         client.command(f"ALTER TABLE {DB}.{table} MODIFY TTL {RETENTION_TTL}")

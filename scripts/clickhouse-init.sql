@@ -20,7 +20,10 @@ CREATE TABLE IF NOT EXISTS forensic_logs.cdr_records (
     ingested_at DateTime('Asia/Kolkata') DEFAULT now(), -- upload time; drives the 15-day retention
     latitude Nullable(Float64),      -- location of the record's cell
     longitude Nullable(Float64),
-    location_source LowCardinality(String) DEFAULT '' -- FILE | TOWER_DB | '' (not found yet)
+    location_source LowCardinality(String) DEFAULT '', -- FILE | TOWER_DB | '' (not found yet)
+    -- Identifies a record within a case; re-imported duplicates are skipped.
+    -- Keep in step with RECORD_KEY_COLUMNS in backend/app/core/schema.py.
+    record_hash UInt64 MATERIALIZED cityHash64(tuple(case_id, source_type, operator, caller_id, receiver_id, call_timestamp, duration, call_type, imei, imsi, cell_id, first_cgi, last_cgi, circle))
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(call_timestamp)
 PRIMARY KEY (case_id, caller_id, imei, call_timestamp)
@@ -56,7 +59,10 @@ CREATE TABLE IF NOT EXISTS forensic_logs.ipdr_records (
     ingested_at DateTime('Asia/Kolkata') DEFAULT now(), -- upload time; drives the 15-day retention
     latitude Nullable(Float64),      -- location of the record's cell
     longitude Nullable(Float64),
-    location_source LowCardinality(String) DEFAULT '' -- FILE | TOWER_DB | '' (not found yet)
+    location_source LowCardinality(String) DEFAULT '', -- FILE | TOWER_DB | '' (not found yet)
+    -- Identifies a record within a case; re-imported duplicates are skipped.
+    -- Keep in step with RECORD_KEY_COLUMNS in backend/app/core/schema.py.
+    record_hash UInt64 MATERIALIZED cityHash64(tuple(case_id, source_type, operator, msisdn, private_ip, public_ip, public_ip_v6, public_port, dest_ip, dest_ip_v6, dest_port, session_start, session_end, upload_bytes, download_bytes, imei, imsi, cell_id))
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(session_start)
 PRIMARY KEY (case_id, dest_ip, session_start)
@@ -95,7 +101,10 @@ CREATE TABLE IF NOT EXISTS forensic_logs.gprs_records (
     ingested_at DateTime('Asia/Kolkata') DEFAULT now(), -- upload time; drives the 15-day retention
     latitude Nullable(Float64),      -- location of the record's cell
     longitude Nullable(Float64),
-    location_source LowCardinality(String) DEFAULT '' -- FILE | TOWER_DB | '' (not found yet)
+    location_source LowCardinality(String) DEFAULT '', -- FILE | TOWER_DB | '' (not found yet)
+    -- Identifies a record within a case; re-imported duplicates are skipped.
+    -- Keep in step with RECORD_KEY_COLUMNS in backend/app/core/schema.py.
+    record_hash UInt64 MATERIALIZED cityHash64(tuple(case_id, source_type, operator, msisdn, ipv4, ipv6, translated_ip, translated_port, destination_ip, destination_port, session_start, session_end, download_bytes, upload_bytes, total_bytes, imei, imsi, cgi, roaming_circle, network_type))
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(session_start)
 PRIMARY KEY (case_id, msisdn, session_start)
