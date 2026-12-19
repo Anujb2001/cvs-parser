@@ -6,7 +6,11 @@ export type SourceType = 'MOBILE' | 'DUMP';
 export interface UploadFileResult {
   filename: string;
   status: 'SUCCESS' | 'FAILED';
+  rows_in_file?: number;
+  /** New records inserted. */
   rows_ingested?: number;
+  /** Records already stored for the same case: not inserted again. */
+  duplicates_ignored?: number;
   located?: LocationCounts;
   error?: string;
 }
@@ -18,6 +22,7 @@ export interface UploadResponse {
   source_type: SourceType;
   filename: string;
   rows_ingested: number;
+  duplicates_ignored: number;
   files: UploadFileResult[];
 }
 

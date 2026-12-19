@@ -2,6 +2,7 @@ import io
 import ipaddress
 import os
 import tempfile
+import uuid
 from datetime import datetime
 from typing import List, Optional
 
@@ -140,15 +141,17 @@ async def upload_telecom_dump(
         filename = upload.filename or "unnamed"
         try:
             contents = await upload.read()
-            rows, located = _ingest_file(
+            counts, located = _ingest_file(
                 case_id, ft_upper, st_upper, operator, filename, contents
             )
             results.append(
                 {
                     "filename": filename,
                     "status": "SUCCESS",
-                    "rows_ingested": rows,
-                    # rows with latitude/longitude: from_file / from_tower_db / missing
+                    # rows_in_file = rows_ingested (new) + duplicates_ignored
+                    **counts,
+                    # rows of the file with latitude/longitude:
+                    # from_file / from_tower_db / missing
                     "located": located,
                 }
             )
@@ -165,6 +168,7 @@ async def upload_telecom_dump(
         raise HTTPException(status_code=400, detail=detail)
 
     total_rows = sum(r["rows_ingested"] for r in succeeded)
+    total_duplicates = sum(r["duplicates_ignored"] for r in succeeded)
     return {
         "status": "SUCCESS" if len(succeeded) == len(results) else "PARTIAL",
         "case_id": case_id,
@@ -173,6 +177,7 @@ async def upload_telecom_dump(
         # Kept for single-file clients: first filename / total rows.
         "filename": results[0]["filename"],
         "rows_ingested": total_rows,
+        "duplicates_ignored": total_duplicates,
         "files": results,
     }
 
@@ -185,9 +190,10 @@ def _ingest_file(
     filename: str,
     contents: bytes,
 ) -> tuple:
-    """Parse one file and insert it into ClickHouse.
+    """Parse one file and insert its new records into ClickHouse.
 
-    Returns (rows ingested, location counts from fill_locations)."""
+    Returns ({rows_in_file, rows_ingested, duplicates_ignored}, location
+    counts from fill_locations)."""
     if not contents:
         raise HTTPException(
             status_code=400, detail="Uploaded file is empty."
@@ -545,10 +551,48 @@ def _ingest_file(
     located = fill_locations(ch_client, pandas_df, cell_col)
 
     try:
-        ch_client.insert_df(table=target_table, df=pandas_df)
+        counts = _insert_new_records(ch_client, target_table, pandas_df, case_id)
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"ClickHouse batch insert failed: {str(e)}"
         )
 
-    return len(pandas_df), located
+    return counts, located
+
+
+def _insert_new_records(client, target_table: str, df: pd.DataFrame, case_id: str) -> dict:
+    """Insert only records not already stored for this case.
+
+    Rows go into a temporary in-memory table with the target's structure, so
+    ClickHouse computes record_hash for them exactly as for stored rows (see
+    RECORD_KEY_COLUMNS in app/core/schema.py). Rows whose hash already exists
+    in the case are skipped. Identical rows within one file are all kept: the
+    operator sent them, and they cannot be told apart.
+    """
+    staging = f"forensic_logs.staging_{uuid.uuid4().hex}"
+    columns = ", ".join(df.columns)
+    existing = (
+        f"record_hash IN (SELECT record_hash FROM {target_table} "
+        "WHERE case_id = {case_id:String})"
+    )
+    client.command(f"CREATE TABLE {staging} AS {target_table} ENGINE = Memory")
+    try:
+        client.insert_df(table=staging, df=df)
+        duplicates = client.query(
+            f"SELECT count() FROM {staging} WHERE {existing}",
+            parameters={"case_id": case_id},
+        ).result_rows[0][0]
+        if duplicates < len(df):
+            client.command(
+                f"INSERT INTO {target_table} ({columns}) "
+                f"SELECT {columns} FROM {staging} WHERE NOT {existing}",
+                parameters={"case_id": case_id},
+            )
+    finally:
+        client.command(f"DROP TABLE IF EXISTS {staging}")
+
+    return {
+        "rows_in_file": len(df),
+        "rows_ingested": len(df) - int(duplicates),
+        "duplicates_ignored": int(duplicates),
+    }

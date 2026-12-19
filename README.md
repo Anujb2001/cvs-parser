@@ -196,11 +196,24 @@ Upload (1..N files, same type + operator + source_type)
    │         • IP columns validated as IPv4 / IPv6 (invalid → NULL; in the
    │           non-Nullable IPDR public_ip / dest_ip → 0.0.0.0)
    │         • remaining text columns → str, NULL → ""
-   │   10. ch_client.insert_df(target_table, df)   ──► ClickHouse
+   │   10. Fill missing latitude/longitude from the tower master (fill_locations)
+   │   11. Insert only records the case does not have yet (_insert_new_records):
+   │         load into a temporary Memory table → count rows whose record_hash
+   │         is already stored for this case_id → INSERT … SELECT the rest
    │
-   └─ Response: overall status SUCCESS | PARTIAL, total rows, per-file results
+   └─ Response: overall status SUCCESS | PARTIAL, totals, per-file results
       (HTTP 400 only if every file failed)
 ```
+
+#### Duplicate records
+
+Uploading the same file twice, or two files that overlap, does not store a record twice within one case. Each record table has a `record_hash` column (`MATERIALIZED cityHash64(tuple(...))`, see `RECORD_KEY_COLUMNS` in [schema.py](backend/app/core/schema.py)). It is a fingerprint of the record's content: `case_id`, `source_type`, `operator` and every data column. It leaves out `file_id`, `ingested_at` and the location columns. On upload, records whose fingerprint already exists **for the same case** are ignored and counted in `duplicates_ignored`.
+
+- Records already stored are kept as they are; they are not updated.
+- The same file in a **different case** is imported in full.
+- The same call in a **tower dump** and in the **suspect's own CDR** is stored once for each, because `source_type` is part of the fingerprint.
+- Identical rows **inside one file** are all kept, because operators sometimes repeat a row. Only rows already in the database are skipped.
+- Applies to CDR, IPDR and GPRS.
 
 | `file_type` | Parser | Target table | Main timestamp |
 |---|---|---|---|
@@ -314,7 +327,7 @@ Cell IDs are matched exactly, ignoring case. Tested with the Delhi Jio file: 332
 | [app/api/towers.py](backend/app/api/towers.py) | Cell-tower master endpoints: import (parse, upsert into Postgres, reload the dictionary, locate records), summary, lookup. |
 | [app/api/parse_tower_file.py](backend/app/api/parse_tower_file.py) | `parse_tower_file(path)`: reads a tower file and repairs damaged rows. |
 | [app/core/tower_locations.py](backend/app/core/tower_locations.py) | `fill_locations()` at upload and `update_record_locations()` after a tower import. |
-| [app/core/schema.py](backend/app/core/schema.py) | `apply_postgres_migrations()` (new `cell_towers` columns) and `apply_clickhouse_migrations()`, run on startup. Each step checks the live schema first (creates `ipdr_records` if missing, adds `source_type` and `ingested_at`, moves the TTL to `ingested_at`, adds the location columns, (re)creates the tower dictionary), so it runs only once per volume. |
+| [app/core/schema.py](backend/app/core/schema.py) | `apply_postgres_migrations()` (new `cell_towers` columns) and `apply_clickhouse_migrations()`, run on startup. Each step checks the live schema first (creates `ipdr_records` if missing, adds `source_type` and `ingested_at`, moves the TTL to `ingested_at`, adds the location columns and `record_hash`, (re)creates the tower dictionary), so it runs only once per volume. |
 | [app/core/security.py](backend/app/core/security.py) | `sanitize_and_validate_sql(raw_sql)` returns `(is_valid, sanitized_sql, error)`. |
 | [app/api/ingestion.py](backend/app/api/ingestion.py) | Upload endpoint and the per-file `_ingest_file()` pipeline described above. |
 | [app/api/parse_input_file.py](backend/app/api/parse_input_file.py) | `parse_cdr_to_dataset`, `parse_ipdr_to_dataset`, `parse_gprs_to_dataset`. |
@@ -335,7 +348,7 @@ React 18 + TypeScript + Vite + Tailwind CSS, with `lucide-react` icons. Cytoscap
 | [src/main.tsx](frontend/src/main.tsx) | Mounts `<App />` into `#root`. |
 | [src/App.tsx](frontend/src/App.tsx) | The single main screen: <br>• **Header**: editable *Active Case* ID (default `CR-DELHI-2026-0089`) and the *Upload Telecom Logs* button.<br>• **AI query bar**: sends the prompt to `/agent/query` and shows the sanitised SQL that ran.<br>• **Tabs**: *Data Grid* (a table of the query result), *Link Network Graph* and *Cell Tower Map* (both placeholders for now). |
 | [src/components/TowerImportModal.tsx](frontend/src/components/TowerImportModal.tsx) | **Cell Tower Master** dialog (header button, not tied to the active case): import tower files with per-file results (new / updated / moved / status changed / rejected, records given a location), towers per provider and circle, and a CGI lookup. |
-| [src/components/FileUploadModal.tsx](frontend/src/components/FileUploadModal.tsx) | Upload dialog. Pick the data source (Suspect Mobile / Tower Dump), the operator (Airtel / Jio / VI) and the category (CDR / IPDR / GPRS), then select or drag in **multiple** `.csv`/`.xlsx`/`.txt` files. Files are sent one per request in sequence, with per-file progress, row counts and errors. Failed files stay in the list so you can retry them. |
+| [src/components/FileUploadModal.tsx](frontend/src/components/FileUploadModal.tsx) | Upload dialog. Pick the data source (Suspect Mobile / Tower Dump), the operator (Airtel / Jio / VI) and the category (CDR / IPDR / GPRS), then select or drag in **multiple** `.csv`/`.xlsx`/`.txt` files. Files are sent one per request in sequence, with per-file progress and errors. The dialog **stays open** after an upload: each file shows how many records were imported, how many duplicates were ignored, how many have a location and what it was imported as, with totals in a message below. **Upload** sends only files not yet done (new or failed); **Clear list** empties the list. Close it with ✕. |
 | [src/services/api.ts](frontend/src/services/api.ts) | `uploadTelecomFile(caseId, fileType, operator, sourceType, files[])` and `queryLocalAgent(caseId, prompt)`. Base URL is `http://localhost:8001/api/v1`. |
 | [src/types/forensic.ts](frontend/src/types/forensic.ts) | `OperatorType`, `FileCategory`, `UploadResponse`, `UploadFileResult`, `AgentQueryResult`, `ForensicRecord`. |
 | [nginx.conf](frontend/nginx.conf) | Sends unknown paths to `index.html` (SPA routing) and proxies `/api/` to `backend_api:8001`. |
@@ -405,13 +418,18 @@ curl -X POST http://localhost:8001/api/v1/ingest/upload \
   "case_id": "CR-DELHI-2026-0089",
   "file_type": "CDR",
   "filename": "airtel_cdr_1.csv",
-  "rows_ingested": 15234,
+  "rows_ingested": 15004,
+  "duplicates_ignored": 230,
   "files": [
-    { "filename": "airtel_cdr_1.csv",  "status": "SUCCESS", "rows_ingested": 15234 },
+    { "filename": "airtel_cdr_1.csv",  "status": "SUCCESS",
+      "rows_in_file": 15234, "rows_ingested": 15004, "duplicates_ignored": 230,
+      "located": { "from_file": 0, "from_tower_db": 14120, "missing": 884 } },
     { "filename": "airtel_cdr_2.xlsx", "status": "FAILED",  "error": "Failed to parse file: ..." }
   ]
 }
 ```
+
+`rows_ingested` counts new records only. `duplicates_ignored` counts records already stored for this case (see [Duplicate records](#duplicate-records)).
 
 ### `POST /agent/query` (JSON)
 

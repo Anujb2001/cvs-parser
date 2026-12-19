@@ -86,10 +86,8 @@ export const App: React.FC = () => {
               >
                 ✕
               </button>
-              <FileUploadModal
-                currentCaseId={caseId}
-                onUploadSuccess={() => setShowUploadModal(false)}
-              />
+              {/* Stays open after an upload so the per-file results can be read; close with ✕ */}
+              <FileUploadModal currentCaseId={caseId} />
             </div>
           </div>
         )}

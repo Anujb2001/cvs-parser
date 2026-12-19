@@ -5,12 +5,19 @@ import { OperatorType, FileCategory, SourceType } from '../types/forensic';
 
 interface Props {
   currentCaseId: string;
-  onUploadSuccess: (rows: number, filenames: string[]) => void;
+  /** Called after a batch in which at least one file was imported. The dialog stays open. */
+  onUploadSuccess?: (rows: number, filenames: string[]) => void;
 }
 
 type FileStatus =
   | { state: 'uploading' }
-  | { state: 'done'; rows: number; located?: number }
+  | {
+      state: 'done';
+      rows: number; // new records imported
+      duplicates: number; // already in the case: ignored
+      located?: number;
+      as: string; // what the file was imported as, e.g. "Tower Dump · AIRTEL · CDR"
+    }
   | { state: 'error'; error: string };
 
 const ACCEPTED_EXTENSIONS = /\.(csv|xlsx|txt)$/i;
@@ -37,6 +44,7 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
   const [uploading, setUploading] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [dragActive, setDragActive] = useState<boolean>(false);
+  const [batch, setBatch] = useState<{ done: number; size: number }>({ done: 0, size: 0 });
 
   const addFiles = (incoming: FileList | null) => {
     if (!incoming || incoming.length === 0) return;
@@ -45,7 +53,6 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
       const seen = new Set(prev.map(fileKey));
       return [...prev, ...accepted.filter((f) => !seen.has(fileKey(f)))];
     });
-    setFileStatus({});
     setStatusMessage(
       accepted.length < incoming.length
         ? { type: 'error', text: 'Some files were skipped: only .csv, .xlsx and .txt are supported.' }
@@ -66,60 +73,82 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
 
   const removeFile = (key: string) => {
     setSelectedFiles((prev) => prev.filter((f) => fileKey(f) !== key));
+    setFileStatus((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
   };
+
+  const clearList = () => {
+    setSelectedFiles([]);
+    setFileStatus({});
+    setStatusMessage(null);
+  };
+
+  // Files still to upload: new ones and failed ones (to retry). Finished files stay
+  // in the list with their results until the list is cleared.
+  const pendingFiles = selectedFiles.filter((f) => fileStatus[fileKey(f)]?.state !== 'done');
 
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (selectedFiles.length === 0) {
+    if (pendingFiles.length === 0) {
       setStatusMessage({ type: 'error', text: 'Please select at least one CDR, IPDR, or GPRS file first.' });
       return;
     }
 
     setUploading(true);
     setStatusMessage(null);
-    setFileStatus({});
+    setBatch({ done: 0, size: pendingFiles.length });
+    const importedAs = `${SOURCE_LABEL[sourceType]} · ${operator} · ${fileType}`;
 
     // One request per file: keeps large dumps independent and gives per-file progress.
     let totalRows = 0;
+    let totalDuplicates = 0;
     const succeeded: File[] = [];
-    for (const file of selectedFiles) {
+    for (const file of pendingFiles) {
       const key = fileKey(file);
       setFileStatus((prev) => ({ ...prev, [key]: { state: 'uploading' } }));
       try {
         const res = await uploadTelecomFile(currentCaseId, fileType, operator, sourceType, [file]);
-        totalRows += res.rows_ingested;
+        const result = res.files[0];
+        const rows = result?.rows_ingested ?? res.rows_ingested;
+        const duplicates = result?.duplicates_ignored ?? 0;
+        totalRows += rows;
+        totalDuplicates += duplicates;
         succeeded.push(file);
-        const loc = res.files[0]?.located;
+        const loc = result?.located;
         const located = loc ? loc.from_file + loc.from_tower_db : undefined;
-        setFileStatus((prev) => ({ ...prev, [key]: { state: 'done', rows: res.rows_ingested, located } }));
+        setFileStatus((prev) => ({ ...prev, [key]: { state: 'done', rows, duplicates, located, as: importedAs } }));
       } catch (err: any) {
         setFileStatus((prev) => ({
           ...prev,
           [key]: { state: 'error', error: err.message || 'Error uploading file.' },
         }));
       }
+      setBatch((b) => ({ ...b, done: b.done + 1 }));
     }
 
-    const failedCount = selectedFiles.length - succeeded.length;
+    const failedCount = pendingFiles.length - succeeded.length;
+    const counts =
+      `${totalRows.toLocaleString()} new record(s) imported` +
+      (totalDuplicates > 0
+        ? `, ${totalDuplicates.toLocaleString()} duplicate(s) already in case ${currentCaseId} ignored`
+        : '');
     if (failedCount === 0) {
       setStatusMessage({
         type: 'success',
-        text: `Successfully ingested ${totalRows.toLocaleString()} ${SOURCE_LABEL[sourceType]} records from ${succeeded.length} file(s) into ClickHouse!`,
+        text: `${succeeded.length} file(s) done: ${counts}.`,
       });
-      setSelectedFiles([]);
-      setFileStatus({});
-      onUploadSuccess(totalRows, succeeded.map((f) => f.name));
     } else {
-      // Keep only the failed files so they can be fixed or retried.
-      const succeededKeys = new Set(succeeded.map(fileKey));
-      setSelectedFiles((prev) => prev.filter((f) => !succeededKeys.has(fileKey(f))));
       setStatusMessage({
         type: 'error',
-        text: `${failedCount} of ${selectedFiles.length} file(s) failed. ${
-          succeeded.length > 0 ? `${totalRows.toLocaleString()} records ingested from the rest.` : ''
+        text: `${failedCount} of ${pendingFiles.length} file(s) failed.${
+          succeeded.length > 0 ? ` From the rest: ${counts}.` : ''
         }`,
       });
     }
+    if (succeeded.length > 0) onUploadSuccess?.(totalRows, succeeded.map((f) => f.name));
     setUploading(false);
   };
 
@@ -240,8 +269,8 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
             <label htmlFor="file-input" className="cursor-pointer flex flex-col items-center justify-center space-y-2">
               <FileText className="w-10 h-10 text-slate-500" />
               <span className="text-sm text-slate-300 font-medium">
-                {selectedFiles.length > 0
-                  ? `${selectedFiles.length} file(s) selected — click to add more`
+                {pendingFiles.length > 0
+                  ? `${pendingFiles.length} file(s) to upload — click to add more`
                   : 'Click to browse or drop files here'}
               </span>
               <span className="text-xs text-slate-500">Select multiple Airtel, Jio, VI exports, up to 2GB each</span>
@@ -260,10 +289,16 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
                       <p className="text-xs text-slate-500">
                         {(f.size / (1024 * 1024)).toFixed(2)} MB
                         {st?.state === 'done' && (
-                          <span className="text-emerald-400">
-                            {' '}· {st.rows.toLocaleString()} rows
-                            {st.located !== undefined && ` · ${st.located.toLocaleString()} with tower location`}
-                          </span>
+                          <>
+                            <span className="text-emerald-400"> · {st.rows.toLocaleString()} new</span>
+                            <span className={st.duplicates > 0 ? 'text-amber-400' : 'text-slate-500'}>
+                              {' '}· {st.duplicates.toLocaleString()} duplicate{st.duplicates === 1 ? '' : 's'} ignored
+                            </span>
+                            {st.located !== undefined && (
+                              <span className="text-slate-400"> · {st.located.toLocaleString()} rows with location</span>
+                            )}
+                            <span className="block text-slate-500">Imported as {st.as}</span>
+                          </>
                         )}
                         {st?.state === 'error' && <span className="text-rose-400"> · {st.error}</span>}
                       </p>
@@ -272,7 +307,7 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
                       {st?.state === 'uploading' && <Loader2 className="w-4 h-4 animate-spin text-blue-400" />}
                       {st?.state === 'done' && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
                       {st?.state === 'error' && <AlertCircle className="w-4 h-4 text-rose-400" />}
-                      {(!st || st.state === 'error') && !uploading && (
+                      {st?.state !== 'uploading' && !uploading && (
                         <button
                           type="button"
                           onClick={() => removeFile(key)}
@@ -309,25 +344,31 @@ export const FileUploadModal: React.FC<Props> = ({ currentCaseId, onUploadSucces
         )}
 
         {/* Submit Button */}
+        {selectedFiles.length > 0 && !uploading && (
+          <div className="flex justify-end -mb-2">
+            <button type="button" onClick={clearList} className="text-xs text-slate-400 hover:text-slate-200">
+              Clear list
+            </button>
+          </div>
+        )}
         <button
           type="submit"
-          disabled={uploading || selectedFiles.length === 0}
+          disabled={uploading || pendingFiles.length === 0}
           className="w-full py-3 px-4 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-600 text-white font-semibold rounded-lg shadow-lg flex items-center justify-center space-x-2 transition-all"
         >
           {uploading ? (
             <>
               <Loader2 className="w-5 h-5 animate-spin" />
               <span>
-                Parsing & Streaming into ClickHouse (
-                {Object.values(fileStatus).filter((s) => s.state !== 'uploading').length + 1}/{selectedFiles.length})...
+                Parsing & Streaming into ClickHouse ({Math.min(batch.done + 1, batch.size)}/{batch.size})...
               </span>
             </>
           ) : (
             <>
               <Upload className="w-5 h-5" />
               <span>
-                Ingest {selectedFiles.length > 1 ? `${selectedFiles.length} ` : ''}
-                {operator} {SOURCE_LABEL[sourceType]} {fileType} File{selectedFiles.length > 1 ? 's' : ''}
+                Ingest {pendingFiles.length > 1 ? `${pendingFiles.length} ` : ''}
+                {operator} {SOURCE_LABEL[sourceType]} {fileType} File{pendingFiles.length > 1 ? 's' : ''}
               </span>
             </>
           )}
