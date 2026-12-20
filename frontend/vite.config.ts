@@ -13,6 +13,11 @@ export default defineConfig({
         changeOrigin: true,
         secure: false,
       },
+      // Offline map tiles are served by the frontend container's nginx
+      '/tiles': {
+        target: 'http://localhost:80',
+        changeOrigin: true,
+      },
     },
   },
   build: {

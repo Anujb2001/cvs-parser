@@ -5,7 +5,7 @@ from typing import Tuple, Optional
 ALLOWED_TABLES = {"cdr_records", "ipdr_records", "gprs_records", "tower_dump_records", "cell_towers", "sdr_subscribers"}
 FORBIDDEN_FUNCTIONS = {"file", "url", "s3", "remote", "eval"}
 
-def sanitize_and_validate_sql(raw_sql: str) -> Tuple[bool, str, Optional[str]]:
+def sanitize_and_validate_sql(raw_sql: str, default_limit: int = 5000) -> Tuple[bool, str, Optional[str]]:
     cleaned_sql = raw_sql.strip().strip("```sql").strip("```").strip()
     
     try:
@@ -27,6 +27,6 @@ def sanitize_and_validate_sql(raw_sql: str) -> Tuple[bool, str, Optional[str]]:
                 return False, "", f"Forbidden function call detected: '{func_name}()'."
                 
     if not ast.args.get("limit"):
-        ast = ast.limit(5000)
+        ast = ast.limit(default_limit)
         
     return True, ast.sql(dialect="clickhouse", pretty=True), None   

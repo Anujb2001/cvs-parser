@@ -7,6 +7,9 @@ import {
   TowerImportResponse,
   TowerSummary,
   TowerRecord,
+  LocationProfile,
+  CompanionsResult,
+  ResultPage,
 } from '../types/forensic';
 
 const API_BASE_URL = 'http://localhost:8001/api/v1';
@@ -56,6 +59,14 @@ export async function queryLocalAgent(
   return response.json();
 }
 
+/** More rows of a large AI query result (Data Grid infinite scroll). */
+export async function getResultPage(queryId: string, offset: number, limit: number): Promise<ResultPage> {
+  const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+  const response = await fetch(`${API_BASE_URL}/agent/results/${encodeURIComponent(queryId)}?${params}`);
+  if (!response.ok) throw await errorFrom(response, 'Could not load more rows');
+  return response.json();
+}
+
 async function errorFrom(response: Response, fallback: string): Promise<Error> {
   try {
     const data = await response.json();
@@ -85,5 +96,39 @@ export async function lookupTower(cellId: string): Promise<TowerRecord | null> {
   const response = await fetch(`${API_BASE_URL}/towers/lookup/${encodeURIComponent(cellId.trim())}`);
   if (response.status === 404) return null;
   if (!response.ok) throw await errorFrom(response, 'Tower lookup failed');
+  return response.json();
+}
+
+function locationParams(caseId: string, number: string, from?: string, to?: string): URLSearchParams {
+  const params = new URLSearchParams({ case_id: caseId, number });
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  return params;
+}
+
+/** Movement trail, towers, last location, night stay and day location of a number. */
+export async function getLocationProfile(
+  caseId: string,
+  number: string,
+  from?: string,
+  to?: string
+): Promise<LocationProfile> {
+  const response = await fetch(`${API_BASE_URL}/locations/profile?${locationParams(caseId, number, from, to)}`);
+  if (!response.ok) throw await errorFrom(response, 'Location lookup failed');
+  return response.json();
+}
+
+/** Numbers seen on the same tower as the target within +/- windowMinutes. */
+export async function getCompanions(
+  caseId: string,
+  number: string,
+  windowMinutes: number,
+  from?: string,
+  to?: string
+): Promise<CompanionsResult> {
+  const params = locationParams(caseId, number, from, to);
+  params.set('window_minutes', String(windowMinutes));
+  const response = await fetch(`${API_BASE_URL}/locations/companions?${params}`);
+  if (!response.ok) throw await errorFrom(response, 'Companion search failed');
   return response.json();
 }

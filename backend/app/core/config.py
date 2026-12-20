@@ -31,4 +31,13 @@ class Settings(BaseSettings):
     # Load the model and cache the system prompt when the backend starts.
     OLLAMA_WARMUP_ON_STARTUP: bool = True
 
+    # AI query results: LIMIT added when the SQL has none, and hard cap on rows
+    # kept per result (ClickHouse stops reading there).
+    AGENT_MAX_RESULT_ROWS: int = 50000
+    # Rows sent with the answer; the Data Grid fetches the rest page by page.
+    AGENT_PAGE_SIZE: int = 1000
+    # Recent results kept in memory for paging, and for how long.
+    AGENT_RESULT_CACHE_SIZE: int = 4
+    AGENT_RESULT_TTL_SECONDS: int = 1800
+
 settings = Settings()
