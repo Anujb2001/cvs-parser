@@ -9,6 +9,9 @@ services:
     container_name: forensic_frontend
     ports:
       - "80:80"
+    volumes:
+      # Offline base map for the Cell Tower Map tab (see map_tiles/README.md)
+      - ./map_tiles:/usr/share/nginx/tiles:ro
     depends_on:
       - backend_api
     networks:

@@ -7,7 +7,7 @@ from app.core.config import settings
 from app.core import database
 from app.core.database import init_postgres_pool
 from app.core.schema import apply_clickhouse_migrations, apply_postgres_migrations
-from app.api import ingestion, analytics, agent, towers
+from app.api import ingestion, analytics, agent, towers, locations
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -50,6 +50,7 @@ app.include_router(ingestion.router, prefix=f"{settings.API_V1_STR}/ingest", tag
 app.include_router(analytics.router, prefix=f"{settings.API_V1_STR}/analytics", tags=["Analytics"])
 app.include_router(agent.router, prefix=f"{settings.API_V1_STR}/agent", tags=["AI Agent"])
 app.include_router(towers.router, prefix=f"{settings.API_V1_STR}/towers", tags=["Cell Towers"])
+app.include_router(locations.router, prefix=f"{settings.API_V1_STR}/locations", tags=["Locations"])
 
 @app.get("/health")
 def health_check():

@@ -65,3 +65,6 @@ Thumbs.db
 data/
 *.csv
 sampledata/
+# Offline map tiles: large, installed per station (see map_tiles/README.md)
+map_tiles/*
+!map_tiles/README.md

@@ -22,6 +22,8 @@ The whole stack runs in Docker on a local machine (WSL 2 / Ubuntu). It needs no 
   - [2. Parsers (format auto-detection)](#2-parsers-format-auto-detection)
   - [3. AI agent (Text-to-SQL)](#3-ai-agent-text-to-sql)
   - [4. Analytics endpoints](#4-analytics-endpoints)
+  - [5. Cell-tower master](#5-cell-tower-master-cell-id--latitudelongitude)
+  - [6. Locating a number (Cell Tower Map)](#6-locating-a-number-cell-tower-map)
 - [Backend modules](#backend-modules)
 - [Frontend modules](#frontend-modules)
 - [Data model](#data-model)
@@ -79,6 +81,8 @@ cvs-parser/
 │       ├── Dockerfile                          # PostGIS + IST timezone
 │       └── init-scripts/01-init-postgis.sql    # Postgres schema (users, cases, SDR, towers, audit)
 ├── scripts/clickhouse-init.sql     # ClickHouse schema for new volumes (cdr/ipdr/gprs tables + TTL)
+├── scripts/mbtiles_to_folder.py    # Unpack a raster .mbtiles into map_tiles/ for the offline map
+├── map_tiles/                      # Offline base-map tiles {z}/{x}/{y}.png (not in git, see its README)
 │
 ├── backend/
 │   ├── Dockerfile
@@ -90,6 +94,7 @@ cvs-parser/
 │       │   ├── database.py         # ClickHouse client factory + asyncpg pool
 │       │   ├── schema.py           # Startup migrations that bring existing ClickHouse / Postgres volumes up to date
 │       │   ├── tower_locations.py  # Latitude/longitude of records from the cell-tower master
+│       │   ├── location_intent.py  # Recognises location questions in the AI query bar
 │       │   └── security.py         # sqlglot SQL sanitizer for LLM output
 │       └── api/
 │           ├── ingestion.py        # POST /ingest/upload: parse → clean → insert
@@ -97,6 +102,7 @@ cvs-parser/
 │           ├── agent.py            # POST /agent/query: English → SQL → results
 │           ├── analytics.py        # Tower-dump matrix and IMEI-swap queries
 │           ├── towers.py           # Cell-tower master: import, summary, lookup
+│           ├── locations.py        # Where a number was: trail, towers, night stay, companions
 │           ├── parse_tower_file.py # Parser for operator cell-tower files (repairs damaged rows)
 │           ├── deps.py             # (empty placeholder)
 │           ├── ingestion_old.py    # Legacy ingestion (not mounted, kept for reference)
@@ -110,6 +116,8 @@ cvs-parser/
 │       ├── App.tsx                 # Main screen: case selector, AI query bar, results tabs
 │       ├── components/FileUploadModal.tsx  # Multi-file upload dialog
 │       ├── components/TowerImportModal.tsx # Cell-tower master: import, summary, lookup
+│       ├── components/LocationPanel.tsx    # Cell Tower Map tab: locate a number, views, lists
+│       ├── components/LocationMap.tsx      # Leaflet map on offline tiles
 │       ├── services/api.ts         # fetch() wrappers for the backend
 │       └── types/forensic.ts       # Shared TypeScript types
 │
@@ -267,6 +275,8 @@ ClickHouse query  ──►  { generated_sql, columns, rows }
 
 The **system prompt** describes the `cdr_records`, `ipdr_records` and `gprs_records` schemas, including `source_type` ('MOBILE' for suspect data, 'DUMP' for tower dumps). It tells the model to return only one SQL block, to use SELECT only, to always filter by `case_id`, and to use ClickHouse IP and time functions. It also lists each table's primary-key order so the generated filters can use the index.
 
+**Location questions skip the LLM.** If the prompt names a mobile number and asks where it was, `detect_location_intent` ([location_intent.py](backend/app/core/location_intent.py)) recognises it and the fixed location queries answer it (see [6. Locating a number](#6-locating-a-number-cell-tower-map)). Examples: *"where was 9876543210 on 07-07-2026"*, *"night stay of +91 98765 43210"*, *"who travelled with 9876543210"*. The response has `kind: "LOCATION"` and the UI opens the map. Everything else goes to the LLM as before (`kind: "SQL"`). The system prompt also asks the LLM to return `latitude`/`longitude` for location-type questions, so those results can be plotted too.
+
 The **SQL guard** in [backend/app/core/security.py](backend/app/core/security.py) is the main safety layer:
 - The query must parse as `SELECT` or `UNION`. Anything else (INSERT, ALTER, DROP, …) is rejected.
 - Every referenced table must be in `ALLOWED_TABLES`: `cdr_records`, `ipdr_records`, `gprs_records`, `tower_dump_records`, `cell_towers`, `sdr_subscribers`.
@@ -315,6 +325,27 @@ Every record has `latitude`, `longitude` and `location_source`:
 
 Cell IDs are matched exactly, ignoring case. Tested with the Delhi Jio file: 332,256 rows gave 326,516 towers; 7,279 damaged records were repaired and 7 rejected. On a machine with free memory an import of that size should take well under a minute; on the 8 GB dev laptop with the LLM loaded it took about 3 minutes.
 
+### 6. Locating a number (Cell Tower Map)
+
+The **Cell Tower Map** tab shows where a mobile number was. Enter the number (any form: `9876543210`, `+91 98765 43210`, `09876543210`) and optional From/To, or ask in the AI query bar. Views:
+
+| View | Shows |
+|---|---|
+| Movement trail | Records in time order. Consecutive records on the same cell are merged into numbered stops joined by a line (green = first, red = last). |
+| Last location | The tower of the latest located record, and the latest 15 records |
+| Most used towers | Every tower, sized by number of records |
+| Night stay (11 PM–6 AM) | Towers used at night. The likely home is the tower seen on the most different nights. |
+| Day location (9 AM–6 PM) | The same for working hours (likely workplace) |
+| Companions | Other numbers seen on the same tower within ±5/15/30/60 minutes, ranked by towers shared. Useful for co-movement / shadow phones. *Show trail* opens that number's trail. |
+
+How records are matched ([locations.py](backend/app/api/locations.py)):
+- **Numbers** are compared on their last 10 digits, so `919876543210` and `9876543210` match.
+- **Whose location a CDR row gives:** the cell belongs to the number the row is about. For Airtel and VI that is `caller_id`. For **Jio** incoming calls/SMS (`VOICE_IN`, `SMS_IN`) it is `receiver_id`, because Jio puts the calling party in `caller_id`. IPDR/GPRS rows use `msisdn`. Both suspect (`MOBILE`) and tower-dump (`DUMP`) records count.
+- **Coordinates** come from the record, or from the tower master at query time if the background update has not reached the record yet. Cells not in the master are listed under the map, so the officer knows which tower file to import.
+- At most 5,000 records are drawn on the trail. Tower counts, night stay and day location always use all records.
+
+**Offline base map:** tiles are served by the frontend nginx from `map_tiles/` (mounted read-only). Without tiles the map still works on a blank background and says so. See [map_tiles/README.md](map_tiles/README.md) for how to install tiles. Leaflet, its CSS and the markers are bundled, and the page makes no request outside the station.
+
 ---
 
 ## Backend modules
@@ -333,6 +364,8 @@ Cell IDs are matched exactly, ignoring case. Tested with the Delhi Jio file: 332
 | [app/api/parse_input_file.py](backend/app/api/parse_input_file.py) | `parse_cdr_to_dataset`, `parse_ipdr_to_dataset`, `parse_gprs_to_dataset`. |
 | [app/api/agent.py](backend/app/api/agent.py) | LLM system prompt, Ollama call, SQL extraction, guard, execution. |
 | [app/api/analytics.py](backend/app/api/analytics.py) | Matrix and IMEI-swap queries. |
+| [app/api/locations.py](backend/app/api/locations.py) | Location profile (trail, towers, last location, night stay, day location) and companions of a number. |
+| [app/core/location_intent.py](backend/app/core/location_intent.py) | `detect_location_intent(prompt)`: number, view and date range of a location question, or `None`. Reads dates like `07-07-2026`, `2026-07-07`, `7 July 2026` and times like `10 pm`, `22:30`. Relative dates ("yesterday") are not applied, and the UI says so. |
 | `ingestion_old.py`, `old_parse_input_file.py` | Earlier versions, not wired in. Safe to delete once no longer needed for reference. |
 
 Python dependencies ([requirements.txt](backend/requirements.txt)): FastAPI, uvicorn, pandas, Polars, pyarrow, openpyxl/fastexcel (Excel), clickhouse-connect, asyncpg, sqlglot, httpx, python-multipart, pydantic(-settings).
@@ -341,12 +374,15 @@ Python dependencies ([requirements.txt](backend/requirements.txt)): FastAPI, uvi
 
 ## Frontend modules
 
-React 18 + TypeScript + Vite + Tailwind CSS, with `lucide-react` icons. Cytoscape and Leaflet are installed but not used yet.
+React 18 + TypeScript + Vite + Tailwind CSS, with `lucide-react` icons. Leaflet draws the Cell Tower Map. Cytoscape is installed but not used yet.
 
 | File | Responsibility |
 |---|---|
 | [src/main.tsx](frontend/src/main.tsx) | Mounts `<App />` into `#root`. |
-| [src/App.tsx](frontend/src/App.tsx) | The single main screen: <br>• **Header**: editable *Active Case* ID (default `CR-DELHI-2026-0089`) and the *Upload Telecom Logs* button.<br>• **AI query bar**: sends the prompt to `/agent/query` and shows the sanitised SQL that ran.<br>• **Tabs**: *Data Grid* (a table of the query result), *Link Network Graph* and *Cell Tower Map* (both placeholders for now). |
+| [src/App.tsx](frontend/src/App.tsx) | The single main screen: <br>• **Header**: editable *Active Case* ID (default `CR-DELHI-2026-0089`) and the *Upload Telecom Logs* button.<br>• **AI query bar**: sends the prompt to `/agent/query` and shows the sanitised SQL that ran.<br>• **Tabs**: *Data Grid* (a table of the query result), *Link Network Graph* (placeholder) and *Cell Tower Map* (`LocationPanel`). Location answers from the query bar open the map. |
+| [src/components/DataGrid.tsx](frontend/src/components/DataGrid.tsx) | Data Grid tab. Fixed height with both scrollbars always visible, a sticky header and pinned row numbers. Only the rows in view are rendered (`@tanstack/react-virtual`). Columns are sized from their contents and can be resized by dragging the header edge. Infinite scroll: the next page is fetched from `/agent/results/{query_id}` about 300 rows before the end of what is loaded. Loaded pages are kept, so scrolling back does not refetch. |
+| [src/components/LocationPanel.tsx](frontend/src/components/LocationPanel.tsx) | Cell Tower Map tab: number/date search, summary cards (records, towers, last location, night stay, day location), the six views and their side lists, unlocated-cell warning. Also plots any AI query result that has latitude/longitude columns. |
+| [src/components/LocationMap.tsx](frontend/src/components/LocationMap.tsx) | Leaflet map on offline tiles (`VITE_TILE_URL`, default `/tiles/{z}/{x}/{y}.png`). Popups are built from text nodes, never HTML. |
 | [src/components/TowerImportModal.tsx](frontend/src/components/TowerImportModal.tsx) | **Cell Tower Master** dialog (header button, not tied to the active case): import tower files with per-file results (new / updated / moved / status changed / rejected, records given a location), towers per provider and circle, and a CGI lookup. |
 | [src/components/FileUploadModal.tsx](frontend/src/components/FileUploadModal.tsx) | Upload dialog. Pick the data source (Suspect Mobile / Tower Dump), the operator (Airtel / Jio / VI) and the category (CDR / IPDR / GPRS), then select or drag in **multiple** `.csv`/`.xlsx`/`.txt` files. Files are sent one per request in sequence, with per-file progress and errors. The dialog **stays open** after an upload: each file shows how many records were imported, how many duplicates were ignored, how many have a location and what it was imported as, with totals in a message below. **Upload** sends only files not yet done (new or failed); **Clear list** empties the list. Close it with ✕. |
 | [src/services/api.ts](frontend/src/services/api.ts) | `uploadTelecomFile(caseId, fileType, operator, sourceType, files[])` and `queryLocalAgent(caseId, prompt)`. Base URL is `http://localhost:8001/api/v1`. |
@@ -436,7 +472,11 @@ curl -X POST http://localhost:8001/api/v1/ingest/upload \
 ```json
 { "case_id": "CR-DELHI-2026-0089", "prompt": "Top 10 numbers called by 9876543210 last week" }
 ```
-Returns `{ status, generated_sql, columns[], rows[][] }`. Errors: 400 (unsafe or invalid SQL), 503 (Ollama unreachable), 504 (Ollama timeout), 500 (ClickHouse error).
+Returns `{ status, kind, generated_sql, columns[], rows[][], query_id, total_rows, truncated }`. The query runs once and returns at most `AGENT_MAX_RESULT_ROWS` rows (`truncated: true` if it hit that cap). `rows` holds the first `AGENT_PAGE_SIZE` rows. When there are more, the whole result is kept in backend memory under `query_id` for paging. Errors: 400 (unsafe or invalid SQL), 503 (Ollama unreachable), 504 (Ollama timeout), 500 (ClickHouse error).
+
+### `GET /agent/results/{query_id}?offset=1000&limit=1000`
+
+The next page of a large AI query result, used by the Data Grid while scrolling. Returns `{ query_id, offset, rows[][], total_rows }`. The server keeps the last `AGENT_RESULT_CACHE_SIZE` results for `AGENT_RESULT_TTL_SECONDS`. After that it returns 404 and the officer runs the query again. Pages are cut from the stored result, not by re-running the SQL with OFFSET: without an ORDER BY, ClickHouse may return rows in a different order each run.
 
 ### `POST /analytics/matrix` (JSON)
 
@@ -475,6 +515,14 @@ Towers per provider and circle: `{ total, groups: [{ operator, circle, towers, d
 
 One tower by CGI (case-insensitive), or 404.
 
+### `GET /locations/profile?case_id=…&number=…&from=…&to=…`
+
+`from`/`to` are optional (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM`). Returns `{ number, time_from, time_to, summary: { events, events_located, towers, towers_unlocated, first_seen, last_seen, last_location, night_stay, day_location, operators }, towers: [{ cell, lat, lon, events, night_events, nights, day_events, days, first_seen, last_seen, address, … }], unlocated_cells, events: [...], events_truncated }`.
+
+### `GET /locations/companions?case_id=…&number=…&window_minutes=15`
+
+Returns `{ number, window_minutes, companions: [{ number, shared_towers, meetings, first_seen, last_seen, cells, operators }] }`.
+
 ### `GET /health`
 
 Returns `{ "status": "HEALTHY", "air_gap_mode": true }`.
@@ -493,6 +541,9 @@ Backend settings live in [backend/app/core/config.py](backend/app/core/config.py
 | `POSTGRES_USER` / `_PASSWORD` / `_DB` | `lea_admin` / *(see file)* / `forensic_db` | Postgres credentials |
 | `OLLAMA_HOST` | `http://host.docker.internal:11434` | Ollama base URL |
 | `OLLAMA_MODEL` | `qwen2.5-coder:7b` | Model used for Text-to-SQL |
+| `AGENT_MAX_RESULT_ROWS` | `50000` | LIMIT added to AI SQL that has none, and the hard cap on rows per result |
+| `AGENT_PAGE_SIZE` | `1000` | Rows sent with the answer; the grid fetches the rest page by page |
+| `AGENT_RESULT_CACHE_SIZE` / `AGENT_RESULT_TTL_SECONDS` | `4` / `1800` | Recent results kept in memory for paging, and for how long |
 
 Default passwords are committed in `config.py` and `docker-compose.yml` for local development only. **Change them before any real deployment.** A `.env` file is git-ignored and is the right place for them.
 
@@ -544,7 +595,9 @@ The design documents describe the finished platform. These items are where the c
 
 **Not implemented yet**
 - Postgres tables (cases, users, SDR, audit) are created but unused: no login/RBAC, case management, SDR lookup or audit logging.
-- Link graph (Cytoscape) and GIS map (Leaflet) tabs are placeholders. The data grid is a plain table, not virtualised.
+- The link graph (Cytoscape) tab is a placeholder.
+- The map plots only the AI result rows already loaded in the grid (the first 1,000 until you scroll).
+- The map needs offline tiles installed in `map_tiles/` (not shipped). Heatmaps, geofences and azimuth sectors are not drawn yet.
 - No PDF/Excel export, no LangGraph multi-step agent, and no separate read-only (`analyst_readonly`) ClickHouse user for the agent.
 
 **Different from the air-gap / deployment rules in CLAUDE.md**

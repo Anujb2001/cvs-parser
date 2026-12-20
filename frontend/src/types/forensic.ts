@@ -28,9 +28,132 @@ export interface UploadResponse {
 
 export interface AgentQueryResult {
   status: string;
+  /** SQL: answered by the LLM. LOCATION: a location question answered by the fixed location queries. */
+  kind?: 'SQL' | 'LOCATION';
   generated_sql: string;
   columns: string[];
+  /** The first page of rows; fetch the rest with query_id. */
   rows: any[][];
+  /** Set when the server holds more rows than `rows`: page with getResultPage(). */
+  query_id?: string | null;
+  /** Rows in the whole result. */
+  total_rows?: number;
+  /** The result hit the server's row cap: there may be more matching records. */
+  truncated?: boolean;
+  location?: LocationAnswer;
+}
+
+export interface ResultPage {
+  query_id: string;
+  offset: number;
+  rows: any[][];
+  total_rows: number;
+}
+
+// ---- Locations of a mobile number (Map tab) ----
+
+/** What the map shows: movement trail, last location, night stay, day location or companions. */
+export type LocationMode = 'trail' | 'last' | 'night' | 'day' | 'companions';
+
+/** A location question asked in the AI query bar. */
+export interface LocationAnswer {
+  mode: LocationMode;
+  number: string;
+  other_numbers: string[];
+  time_from: string | null;
+  time_to: string | null;
+  /** E.g. a date in the question that could not be applied. */
+  note: string | null;
+  profile: LocationProfile;
+}
+
+export interface LocationPlace {
+  cell: string;
+  lat: number;
+  lon: number;
+  address: string | null;
+  town: string | null;
+}
+
+export interface LocationTower {
+  cell: string;
+  /** null when the cell is not in the tower master. */
+  lat: number | null;
+  lon: number | null;
+  events: number;
+  /** Records between 11 PM and 6 AM, and on how many different nights. */
+  night_events: number;
+  nights: number;
+  /** Records between 9 AM and 6 PM, and on how many different days. */
+  day_events: number;
+  days: number;
+  first_seen: string;
+  last_seen: string;
+  operators: string[];
+  address: string | null;
+  town: string | null;
+  site_name: string | null;
+  azimuth: number | null;
+  in_master: boolean;
+}
+
+export interface LocationEvent {
+  ts: string;
+  record_type: FileCategory;
+  source_type: SourceType;
+  operator: string;
+  activity: string;
+  other_party: string;
+  duration: number;
+  cell: string;
+  lat: number | null;
+  lon: number | null;
+  imei: string;
+  file_id: string;
+}
+
+export interface LocationProfile {
+  status: string;
+  case_id: string;
+  number: string;
+  time_from: string | null;
+  time_to: string | null;
+  summary: {
+    events: number;
+    events_located: number;
+    towers: number;
+    towers_unlocated: number;
+    first_seen: string | null;
+    last_seen: string | null;
+    last_location: (LocationPlace & { ts: string }) | null;
+    night_stay: LocationPlace | null;
+    day_location: LocationPlace | null;
+    operators: string[];
+  };
+  /** Most used first. */
+  towers: LocationTower[];
+  unlocated_cells: string[];
+  /** In time order, at most 5000. */
+  events: LocationEvent[];
+  events_truncated: boolean;
+}
+
+export interface Companion {
+  number: string;
+  shared_towers: number;
+  /** Target records that had this number on the same tower within the window. */
+  meetings: number;
+  first_seen: string;
+  last_seen: string;
+  cells: string[];
+  operators: string[];
+}
+
+export interface CompanionsResult {
+  status: string;
+  number: string;
+  window_minutes: number;
+  companions: Companion[];
 }
 
 export interface ForensicRecord {

@@ -1,13 +1,17 @@
+import asyncio
 import logging
 import re
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from pydantic_settings import BaseSettings
 
 from app.core.config import settings
 from app.core.security import sanitize_and_validate_sql
 from app.core.database import get_clickhouse_client
+from app.core import result_cache
+from app.core.location_intent import detect_location_intent
+from app.api.locations import build_location_profile, plain_rows
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +126,8 @@ CRITICAL RULES:
    - `cdr_records`: `case_id`, `caller_id`, `imei`, `call_timestamp`
    - `ipdr_records`: `case_id`, `dest_ip`, `session_start`, `public_ip`, `msisdn`
    - `gprs_records`: `case_id`, `msisdn`, `session_start`, `imei`
+6. LOCATION QUESTIONS: when the officer asks where numbers were, always select `latitude`, `longitude`,
+   the cell ID column, the timestamp and the number, so the result can be drawn on the map.
 """
 
 def _ollama_payload(prompt: str, num_predict: int) -> dict:
@@ -169,8 +175,39 @@ def extract_sql_from_response(raw_response: str) -> str:
 
 @router.post("/query")
 async def execute_agent_query(req: AgentQueryRequest):
-    """Translates officer natural English prompt into sanitized ClickHouse SQL using local Ollama."""
-    
+    """Translates officer natural English prompt into sanitized ClickHouse SQL using local Ollama.
+
+    Location questions about a number ("where was 98xxxxxxxx on 07-07-2026",
+    "night stay of ...", "who travelled with ...") skip the LLM and use the
+    fixed location queries: exact, instant, and shown on the map.
+    """
+    intent = detect_location_intent(req.prompt)
+    if intent is not None:
+        profile = await build_location_profile(
+            req.case_id, intent.number, intent.time_from, intent.time_to
+        )
+        columns, rows = plain_rows(profile)
+        return {
+            "status": "SUCCESS",
+            "kind": "LOCATION",
+            "generated_sql": "",
+            "columns": columns,
+            "rows": rows,
+            # All rows are in this response (at most 5000): nothing to page
+            "query_id": None,
+            "total_rows": len(rows),
+            "truncated": profile["events_truncated"],
+            "location": {
+                "mode": intent.mode,
+                "number": intent.number,
+                "other_numbers": intent.other_numbers,
+                "time_from": intent.time_from,
+                "time_to": intent.time_to,
+                "note": intent.note,
+                "profile": profile,
+            },
+        }
+
     formatted_user_prompt = f"Case ID: {req.case_id}\nOfficer Question: {req.prompt}"
 
     # 1. Call Local Ollama Container
@@ -201,26 +238,65 @@ async def execute_agent_query(req: AgentQueryRequest):
     # 2. Extract and Sanitize SQL
     extracted_sql = extract_sql_from_response(raw_llm_response)
     
-    is_valid, sanitized_sql, error_msg = sanitize_and_validate_sql(extracted_sql)
+    is_valid, sanitized_sql, error_msg = sanitize_and_validate_sql(
+        extracted_sql, default_limit=settings.AGENT_MAX_RESULT_ROWS
+    )
     if not is_valid:
         raise HTTPException(
             status_code=400, 
             detail=f"LLM generated unsafe or invalid SQL: {error_msg}"
         )
 
-    # 3. Execute Sanitized Query against ClickHouse
+    # 3. Execute Sanitized Query against ClickHouse. The row cap also holds
+    # when the LLM wrote its own large LIMIT; ClickHouse stops reading there.
+    max_rows = settings.AGENT_MAX_RESULT_ROWS
     try:
-        ch_client = get_clickhouse_client()
-        query_res = ch_client.query(sanitized_sql)
+        query_res = await asyncio.to_thread(
+            get_clickhouse_client().query,
+            sanitized_sql,
+            settings={"max_result_rows": max_rows, "result_overflow_mode": "break"},
+        )
     except Exception as e:
         raise HTTPException(
             status_code=500, 
             detail=f"Execution error on ClickHouse database: {str(e)}"
         )
 
+    # 'break' stops at a block boundary, so a few extra rows may arrive
+    all_rows = query_res.result_rows
+    truncated = len(all_rows) >= max_rows
+    all_rows = all_rows[:max_rows]
+    columns = list(query_res.column_names)
+    page = settings.AGENT_PAGE_SIZE
     return {
         "status": "SUCCESS",
+        "kind": "SQL",
         "generated_sql": sanitized_sql,
-        "columns": query_res.column_names,
-        "rows": query_res.result_rows
+        "columns": columns,
+        # First page only; the Data Grid fetches the rest from /results/{query_id}
+        "rows": all_rows[:page],
+        "query_id": result_cache.store(columns, all_rows) if len(all_rows) > page else None,
+        "total_rows": len(all_rows),
+        "truncated": truncated,
+    }
+
+
+@router.get("/results/{query_id}")
+async def get_result_page(
+    query_id: str,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(1000, ge=1, le=5000),
+):
+    """A page of a recent AI query result, for the Data Grid's infinite scroll."""
+    result = result_cache.get(query_id)
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail="This result is no longer kept on the server. Run the query again.",
+        )
+    return {
+        "query_id": query_id,
+        "offset": offset,
+        "rows": result.rows[offset : offset + limit],
+        "total_rows": len(result.rows),
     }

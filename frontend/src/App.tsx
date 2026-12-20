@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { Shield, Database, Search, Terminal, Cpu, MapPin, Network, Table, RadioTower } from 'lucide-react';
 import { FileUploadModal } from './components/FileUploadModal';
 import { TowerImportModal } from './components/TowerImportModal';
+import { LocationPanel } from './components/LocationPanel';
+import { DataGrid } from './components/DataGrid';
 import { queryLocalAgent } from './services/api';
 import { AgentQueryResult } from './types/forensic';
 
@@ -22,6 +24,8 @@ export const App: React.FC = () => {
     try {
       const res = await queryLocalAgent(caseId, prompt);
       setQueryResults(res);
+      // "Where was 98xxxxxxxx ...", "night stay of ..." etc. are answered on the map
+      if (res.kind === 'LOCATION') setActiveTab('MAP');
     } catch (err: any) {
       alert(`Agent Query Error: ${err.message}`);
     } finally {
@@ -131,8 +135,22 @@ export const App: React.FC = () => {
             </button>
           </form>
 
+          {/* Location questions are answered by fixed queries, not LLM SQL */}
+          {queryResults?.kind === 'LOCATION' && queryResults.location && (
+            <div className="mt-3 pt-3 border-t border-slate-800 flex items-start space-x-2 text-xs text-slate-400">
+              <MapPin className="w-4 h-4 text-blue-400 flex-shrink-0 mt-0.5" />
+              <span>
+                <span className="text-blue-400 font-bold">Location lookup </span>
+                for {queryResults.location.number}
+                {queryResults.location.time_from &&
+                  ` from ${queryResults.location.time_from} to ${queryResults.location.time_to}`}
+                {' '}(exact query, no AI-generated SQL). Shown on the Cell Tower Map tab.
+              </span>
+            </div>
+          )}
+
           {/* Generated SQL Display */}
-          {queryResults && (
+          {queryResults && queryResults.kind !== 'LOCATION' && (
             <div className="mt-3 pt-3 border-t border-slate-800 flex items-start space-x-2 text-xs font-mono text-slate-400">
               <Terminal className="w-4 h-4 text-blue-400 flex-shrink-0 mt-0.5" />
               <div className="overflow-x-auto">
@@ -181,46 +199,15 @@ export const App: React.FC = () => {
             </button>
           </div>
           <span className="text-xs text-slate-500 font-semibold">
-            {queryResults ? `${queryResults.rows.length} records returned` : 'Ready for case analysis'}
+            {queryResults
+              ? `${(queryResults.total_rows ?? queryResults.rows.length).toLocaleString()} records returned`
+              : 'Ready for case analysis'}
           </span>
         </div>
 
         {/* View Component Display */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 min-h-[450px]">
-          {activeTab === 'GRID' && (
-            <div className="overflow-x-auto">
-              {queryResults && queryResults.rows.length > 0 ? (
-                <table className="w-full text-left text-xs text-slate-300 font-mono">
-                  <thead className="bg-slate-950 text-slate-400 uppercase tracking-wider border-b border-slate-800">
-                    <tr>
-                      {queryResults.columns.map((col, idx) => (
-                        <th key={idx} className="p-3">
-                          {col}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/50">
-                    {queryResults.rows.map((row, rIdx) => (
-                      <tr key={rIdx} className="hover:bg-slate-800/40 transition-colors">
-                        {row.map((cell, cIdx) => (
-                          <td key={cIdx} className="p-3 whitespace-nowrap">
-                            {String(cell)}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              ) : (
-                <div className="flex flex-col items-center justify-center h-80 text-slate-500">
-                  <Table className="w-12 h-12 mb-3 stroke-1" />
-                  <p className="text-sm font-medium">No active search query results to display.</p>
-                  <p className="text-xs text-slate-600 mt-1">Upload telecom files or run a prompt above.</p>
-                </div>
-              )}
-            </div>
-          )}
+          {activeTab === 'GRID' && <DataGrid result={queryResults} />}
 
           {activeTab === 'GRAPH' && (
             <div className="flex flex-col items-center justify-center h-80 text-slate-500">
@@ -230,13 +217,14 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {activeTab === 'MAP' && (
-            <div className="flex flex-col items-center justify-center h-80 text-slate-500">
-              <MapPin className="w-12 h-12 mb-3 stroke-1" />
-              <p className="text-sm font-medium">Geospatial Cell Tower Mapping Component</p>
-              <p className="text-xs text-slate-600 mt-1">Leaflet.js renders offline vector map tiles and movement trails.</p>
-            </div>
-          )}
+          {/* Kept mounted so the map and its state survive tab switches */}
+          <div className={activeTab === 'MAP' ? '' : 'hidden'}>
+            <LocationPanel
+              caseId={caseId}
+              answer={queryResults?.kind === 'LOCATION' ? queryResults.location ?? null : null}
+              queryResult={queryResults}
+            />
+          </div>
         </div>
       </main>
     </div>
