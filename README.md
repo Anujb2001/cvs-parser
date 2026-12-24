@@ -24,6 +24,7 @@ The whole stack runs in Docker on a local machine (WSL 2 / Ubuntu). It needs no 
   - [4. Analytics endpoints](#4-analytics-endpoints)
   - [5. Cell-tower master](#5-cell-tower-master-cell-id--latitudelongitude)
   - [6. Locating a number (Cell Tower Map)](#6-locating-a-number-cell-tower-map)
+  - [7. IPDR calling-app analysis](#7-ipdr-calling-app-analysis)
 - [Backend modules](#backend-modules)
 - [Frontend modules](#frontend-modules)
 - [Data model](#data-model)
@@ -346,6 +347,32 @@ How records are matched ([locations.py](backend/app/api/locations.py)):
 
 **Offline base map:** tiles are served by the frontend nginx from `map_tiles/` (mounted read-only). Without tiles the map still works on a blank background and says so. See [map_tiles/README.md](map_tiles/README.md) for how to install tiles. Leaflet, its CSS and the markers are bundled, and the page makes no request outside the station.
 
+### 7. IPDR calling-app analysis
+
+The **IPDR Apps** tab shows which numbers of the case made WhatsApp, Telegram, Signal, FaceTime and other internet calls. Upload IPDR files as usual, open the tab and click **Analyse IPDR**. Run it again after uploading more files: the tab warns when the result is out of date.
+
+An IPDR record only says "this phone talked to IP X on port Y", but calling apps are recognisable from that pair. Each one sends calls through its own relay servers on characteristic ports. The rules are in [voip_signatures.py](backend/app/core/voip_signatures.py). They are tried in order and the first match wins:
+
+| Rule | App | Recognised by |
+|---|---|---|
+| `TELEGRAM_CALL` | Telegram (call) | Telegram IP ranges, ports 596–599 / 1400 (call reflectors) |
+| `WHATSAPP_CALL` | WhatsApp (call) | Meta IP ranges or an IPv6 address containing `face:b00c`, STUN/TURN ports 3478/3479/5349/5350. Messenger and Instagram calls use the same servers. |
+| `SIGNAL_CALL` | Signal (call) | Known Signal TURN relay addresses, any port |
+| `FACETIME_CALL` / `FACETIME_P2P` | FaceTime (call) | Apple ranges, or another phone's IP, on FaceTime ports 3478–3497 / 16384–16387 / 16393–16402 |
+| `GOOGLE_CALL` | Google Meet / Duo | Google STUN ports 19302–19309 |
+| `P2P_CALL` | Unknown app (direct) | The destination is another phone's IPv6 address (Airtel/Jio/Vi subscriber ranges) on a high port, i.e. call media sent directly between two phones |
+| `STUN_TURN_OTHER` | Unknown VoIP app | A STUN/TURN port to any other server (LOW confidence) |
+| `WHATSAPP_CHAT`, `TELEGRAM_CHAT`, `SIGNAL_CHAT` | (messaging) | The app's chat connection: the app was in use, but not necessarily a call |
+
+Each result records the rule that matched and a confidence: **HIGH** means app-owned IPs on the app's call ports, **MEDIUM** a strong pattern, **LOW** VoIP with the app unknown. The rules are listed in the tab under *How apps are recognised*. Records that match no rule (ordinary web traffic, push notifications on 5223/5228) are left out.
+
+The analysis is one `INSERT … SELECT` inside ClickHouse into `ipdr_app_events`, replacing the case's previous result. The tab shows totals, a per-app table and a per-number table. Clicking a row lists its records in the grid below.
+
+Limits:
+- **No byte totals per app.** Airtel repeats the whole data session's volume on every flow row of the session, so sums would count it many times over. Per-record bytes are shown in the grid.
+- **Airtel `session_start`/`session_end` are the data session's times, not the flow's.** The parser maps `Session_Start_Time`; the flow's own time is in `Event_Start_Time`, which is not stored yet.
+- **Signal** servers run on cloud providers and change, so the rule lists single confirmed addresses. Add new ones to `SIGNAL_CALL_RELAYS` / `SIGNAL_SERVICE`, rebuild the backend and re-analyse.
+
 ---
 
 ## Backend modules
@@ -364,6 +391,8 @@ How records are matched ([locations.py](backend/app/api/locations.py)):
 | [app/api/parse_input_file.py](backend/app/api/parse_input_file.py) | `parse_cdr_to_dataset`, `parse_ipdr_to_dataset`, `parse_gprs_to_dataset`. |
 | [app/api/agent.py](backend/app/api/agent.py) | LLM system prompt, Ollama call, SQL extraction, guard, execution. |
 | [app/api/analytics.py](backend/app/api/analytics.py) | Matrix and IMEI-swap queries. |
+| [app/api/ipdr.py](backend/app/api/ipdr.py) | IPDR calling-app analysis: `POST /analyse` (re-classify a case's IPDR records into `ipdr_app_events`), summary, records for the grid, signature list. One analysis per case at a time (409 otherwise). |
+| [app/core/voip_signatures.py](backend/app/core/voip_signatures.py) | Calling/messaging app signatures (IP ranges + ports), validated at import and turned into one ClickHouse `multiIf` expression. Tests: [tests/test_voip_signatures.py](backend/tests/test_voip_signatures.py). |
 | [app/api/locations.py](backend/app/api/locations.py) | Location profile (trail, towers, last location, night stay, day location) and companions of a number. |
 | [app/core/location_intent.py](backend/app/core/location_intent.py) | `detect_location_intent(prompt)`: number, view and date range of a location question, or `None`. Reads dates like `07-07-2026`, `2026-07-07`, `7 July 2026` and times like `10 pm`, `22:30`. Relative dates ("yesterday") are not applied, and the UI says so. |
 | `ingestion_old.py`, `old_parse_input_file.py` | Earlier versions, not wired in. Safe to delete once no longer needed for reference. |
@@ -382,6 +411,7 @@ React 18 + TypeScript + Vite + Tailwind CSS, with `lucide-react` icons. Leaflet 
 | [src/App.tsx](frontend/src/App.tsx) | The single main screen: <br>• **Header**: editable *Active Case* ID (default `CR-DELHI-2026-0089`) and the *Upload Telecom Logs* button.<br>• **AI query bar**: sends the prompt to `/agent/query` and shows the sanitised SQL that ran.<br>• **Tabs**: *Data Grid* (a table of the query result), *Link Network Graph* (placeholder) and *Cell Tower Map* (`LocationPanel`). Location answers from the query bar open the map. |
 | [src/components/DataGrid.tsx](frontend/src/components/DataGrid.tsx) | Data Grid tab. Fixed height with both scrollbars always visible, a sticky header and pinned row numbers. Only the rows in view are rendered (`@tanstack/react-virtual`). Columns are sized from their contents and can be resized by dragging the header edge. Infinite scroll: the next page is fetched from `/agent/results/{query_id}` about 300 rows before the end of what is loaded. Loaded pages are kept, so scrolling back does not refetch. |
 | [src/components/LocationPanel.tsx](frontend/src/components/LocationPanel.tsx) | Cell Tower Map tab: number/date search, summary cards (records, towers, last location, night stay, day location), the six views and their side lists, unlocated-cell warning. Also plots any AI query result that has latitude/longitude columns. |
+| [src/components/IpdrAnalysisPanel.tsx](frontend/src/components/IpdrAnalysisPanel.tsx) | IPDR Apps tab: *Analyse IPDR* button, out-of-date warning, totals, Calls / Messaging / All filter, per-app and per-number tables (click to filter the records grid), and the list of recognition rules. |
 | [src/components/LocationMap.tsx](frontend/src/components/LocationMap.tsx) | Leaflet map on offline tiles (`VITE_TILE_URL`, default `/tiles/{z}/{x}/{y}.png`). Popups are built from text nodes, never HTML. |
 | [src/components/TowerImportModal.tsx](frontend/src/components/TowerImportModal.tsx) | **Cell Tower Master** dialog (header button, not tied to the active case): import tower files with per-file results (new / updated / moved / status changed / rejected, records given a location), towers per provider and circle, and a CGI lookup. |
 | [src/components/FileUploadModal.tsx](frontend/src/components/FileUploadModal.tsx) | Upload dialog. Pick the data source (Suspect Mobile / Tower Dump), the operator (Airtel / Jio / VI) and the category (CDR / IPDR / GPRS), then select or drag in **multiple** `.csv`/`.xlsx`/`.txt` files. Files are sent one per request in sequence, with per-file progress and errors. The dialog **stays open** after an upload: each file shows how many records were imported, how many duplicates were ignored, how many have a location and what it was imported as, with totals in a message below. **Upload** sends only files not yet done (new or failed); **Clear list** empties the list. Close it with ✕. |
@@ -522,6 +552,22 @@ One tower by CGI (case-insensitive), or 404.
 ### `GET /locations/companions?case_id=…&number=…&window_minutes=15`
 
 Returns `{ number, window_minutes, companions: [{ number, shared_towers, meetings, first_seen, last_seen, cells, operators }] }`.
+
+### `POST /ipdr/analyse` (JSON)
+
+`{ "case_id": "..." }`. Classifies the case's IPDR records, replacing the previous result, and returns the summary below. 404 if the case has no IPDR records, 409 if an analysis of the case is already running.
+
+### `GET /ipdr/summary?case_id=…`
+
+The last result: `{ analysed, analysed_at, stale, totals: { ipdr_records, app_records, call_records, messaging_records, numbers_with_calls, numbers_with_apps }, apps: [{ app, category, records, numbers, first_seen, last_seen, source_types, confidence }], numbers: [{ msisdn, app, category, records, destinations, first_seen, last_seen, imeis, source_type }], numbers_truncated }`. `stale` is true when IPDR files were uploaded after the analysis.
+
+### `GET /ipdr/events?case_id=…&app=…&category=CALL|MESSAGING&msisdn=…`
+
+App records in time order, in the same shape as `/agent/query` (first page plus `query_id` for `/agent/results/{query_id}`).
+
+### `GET /ipdr/signatures`
+
+The recognition rules in the order they are tried.
 
 ### `GET /health`
 

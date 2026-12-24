@@ -233,3 +233,75 @@ export interface TowerRecord {
   first_imported_at: string | null;
   last_imported_at: string | null;
 }
+
+// ---- IPDR calling-app analysis (IPDR Apps tab) ----
+
+/** CALL: call traffic (set-up, relay or media). MESSAGING: the app was in use, not necessarily a call. */
+export type AppCategory = 'CALL' | 'MESSAGING';
+/** HIGH: app-owned IPs and call ports. MEDIUM: strong pattern. LOW: looks like VoIP, app unknown. */
+export type Confidence = 'HIGH' | 'MEDIUM' | 'LOW';
+
+export interface IpdrAppRow {
+  app: string;
+  category: AppCategory;
+  records: number;
+  numbers: number;
+  first_seen: string;
+  last_seen: string;
+  source_types: SourceType[];
+  /** Records per confidence level. */
+  confidence: Partial<Record<Confidence, number>>;
+}
+
+/** One number's use of one app. */
+export interface IpdrNumberAppRow {
+  msisdn: string;
+  app: string;
+  category: AppCategory;
+  records: number;
+  /** Distinct servers / peers contacted. */
+  destinations: number;
+  first_seen: string;
+  last_seen: string;
+  imeis: string[];
+  source_type: SourceType;
+}
+
+export interface IpdrAnalysisSummary {
+  status: string;
+  case_id: string;
+  analysed: boolean;
+  analysed_at: string | null;
+  /** IPDR records were uploaded after the analysis ran: run it again to include them. */
+  stale: boolean;
+  totals: {
+    ipdr_records: number;
+    app_records: number;
+    call_records: number;
+    messaging_records: number;
+    numbers_with_calls: number;
+    numbers_with_apps: number;
+  };
+  /** Calls first, then messaging; most records first. */
+  apps: IpdrAppRow[];
+  /** At most 1000. */
+  numbers: IpdrNumberAppRow[];
+  numbers_truncated: boolean;
+}
+
+export interface IpdrEventFilter {
+  app?: string;
+  category?: AppCategory;
+  msisdn?: string;
+}
+
+/** A rule used to recognise an app, in the order they are tried. */
+export interface VoipSignature {
+  id: string;
+  app: string;
+  category: AppCategory;
+  confidence: Confidence;
+  networks: string[];
+  ports: string[];
+  evidence: string;
+}

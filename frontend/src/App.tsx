@@ -1,20 +1,23 @@
 import React, { useState } from 'react';
-import { Shield, Database, Search, Terminal, Cpu, MapPin, Network, Table, RadioTower } from 'lucide-react';
+import { Shield, Database, Search, Terminal, Cpu, MapPin, Network, Table, RadioTower, PhoneCall } from 'lucide-react';
 import { FileUploadModal } from './components/FileUploadModal';
 import { TowerImportModal } from './components/TowerImportModal';
 import { LocationPanel } from './components/LocationPanel';
 import { DataGrid } from './components/DataGrid';
+import { IpdrAnalysisPanel } from './components/IpdrAnalysisPanel';
 import { queryLocalAgent } from './services/api';
 import { AgentQueryResult } from './types/forensic';
 
 export const App: React.FC = () => {
   const [caseId, setCaseId] = useState<string>('CR-DELHI-2026-0089');
-  const [activeTab, setActiveTab] = useState<'GRID' | 'GRAPH' | 'MAP'>('GRID');
+  const [activeTab, setActiveTab] = useState<'GRID' | 'GRAPH' | 'MAP' | 'IPDR'>('GRID');
   const [showUploadModal, setShowUploadModal] = useState<boolean>(false);
   const [showTowerModal, setShowTowerModal] = useState<boolean>(false);
   const [prompt, setPrompt] = useState<string>('');
   const [agentLoading, setAgentLoading] = useState<boolean>(false);
   const [queryResults, setQueryResults] = useState<AgentQueryResult | null>(null);
+  // Bumped after each upload, so the IPDR analysis notices new records
+  const [uploadCount, setUploadCount] = useState<number>(0);
 
   const handleAgentSearch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -91,7 +94,7 @@ export const App: React.FC = () => {
                 ✕
               </button>
               {/* Stays open after an upload so the per-file results can be read; close with ✕ */}
-              <FileUploadModal currentCaseId={caseId} />
+              <FileUploadModal currentCaseId={caseId} onUploadSuccess={() => setUploadCount((c) => c + 1)} />
             </div>
           </div>
         )}
@@ -197,6 +200,17 @@ export const App: React.FC = () => {
               <MapPin className="w-4 h-4" />
               <span>Cell Tower Map</span>
             </button>
+            <button
+              onClick={() => setActiveTab('IPDR')}
+              className={`px-4 py-2 rounded-lg text-sm font-semibold flex items-center space-x-2 transition-all ${
+                activeTab === 'IPDR'
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-slate-900 text-slate-400 hover:bg-slate-800'
+              }`}
+            >
+              <PhoneCall className="w-4 h-4" />
+              <span>IPDR Apps</span>
+            </button>
           </div>
           <span className="text-xs text-slate-500 font-semibold">
             {queryResults
@@ -216,6 +230,8 @@ export const App: React.FC = () => {
               <p className="text-xs text-slate-600 mt-1">Cytoscape.js visualizes call chains and target node relationships.</p>
             </div>
           )}
+
+          {activeTab === 'IPDR' && <IpdrAnalysisPanel caseId={caseId} refreshKey={uploadCount} />}
 
           {/* Kept mounted so the map and its state survive tab switches */}
           <div className={activeTab === 'MAP' ? '' : 'hidden'}>

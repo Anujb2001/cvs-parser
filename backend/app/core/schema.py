@@ -110,6 +110,44 @@ CREATE_IPDR_TABLE = f"""
 """
 
 
+# IPDR records recognised as calling / messaging app traffic (see
+# app/core/voip_signatures.py). Rebuilt per case by POST /ipdr/analyse.
+# ingested_at is copied from the IPDR record, so a result expires with the
+# record it came from.
+CREATE_IPDR_APP_EVENTS_TABLE = f"""
+    CREATE TABLE IF NOT EXISTS {DB}.ipdr_app_events (
+        case_id String,
+        source_type LowCardinality(String),
+        operator LowCardinality(String),
+        msisdn String,
+        imei String,
+        imsi String,
+        app LowCardinality(String),
+        category LowCardinality(String),
+        confidence LowCardinality(String),
+        rule_id LowCardinality(String),
+        dest_ip String,
+        dest_port UInt16,
+        public_ip String,
+        public_port UInt16,
+        session_start DateTime('Asia/Kolkata'),
+        session_end DateTime('Asia/Kolkata'),
+        upload_bytes UInt64,
+        download_bytes UInt64,
+        cell_id String,
+        latitude Nullable(Float64),
+        longitude Nullable(Float64),
+        file_id String,
+        record_hash UInt64,
+        ingested_at DateTime('Asia/Kolkata'),
+        analysed_at DateTime('Asia/Kolkata') DEFAULT now()
+    ) ENGINE = MergeTree()
+    PARTITION BY toYYYYMM(session_start)
+    ORDER BY (case_id, msisdn, app, session_start)
+    TTL {RETENTION_TTL}
+"""
+
+
 def _columns(client, table: str) -> set:
     rows = client.query(
         "SELECT name FROM system.columns WHERE database = {db:String} AND table = {t:String}",
@@ -192,6 +230,7 @@ def apply_clickhouse_migrations() -> None:
     try:
         client = get_clickhouse_client()
         client.command(CREATE_IPDR_TABLE)
+        client.command(CREATE_IPDR_APP_EVENTS_TABLE)
         for table, source_type_after in RECORD_TABLES.items():
             _migrate_table(client, table, source_type_after)
         client.command(_tower_dictionary_ddl())
