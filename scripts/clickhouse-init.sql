@@ -111,6 +111,41 @@ PRIMARY KEY (case_id, msisdn, session_start)
 ORDER BY (case_id, msisdn, session_start, imei)
 TTL ingested_at + INTERVAL 15 DAY DELETE;
 
+-- 3b. IPDR APP EVENTS: IPDR records recognised as calling / messaging app
+-- traffic (WhatsApp, Telegram, Signal, ...). Rebuilt per case by
+-- POST /ipdr/analyse from the signatures in backend/app/core/voip_signatures.py.
+-- ingested_at is copied from the IPDR record, so results expire with it.
+CREATE TABLE IF NOT EXISTS forensic_logs.ipdr_app_events (
+    case_id String,
+    source_type LowCardinality(String),
+    operator LowCardinality(String),
+    msisdn String,
+    imei String,
+    imsi String,
+    app LowCardinality(String),         -- WhatsApp, Telegram, Signal, ...
+    category LowCardinality(String),    -- CALL | MESSAGING
+    confidence LowCardinality(String),  -- HIGH | MEDIUM | LOW
+    rule_id LowCardinality(String),     -- signature that matched
+    dest_ip String,                     -- IPv4 or IPv6
+    dest_port UInt16,
+    public_ip String,
+    public_port UInt16,
+    session_start DateTime('Asia/Kolkata'),
+    session_end DateTime('Asia/Kolkata'),
+    upload_bytes UInt64,
+    download_bytes UInt64,
+    cell_id String,
+    latitude Nullable(Float64),
+    longitude Nullable(Float64),
+    file_id String,
+    record_hash UInt64,                 -- the ipdr_records row it came from
+    ingested_at DateTime('Asia/Kolkata'),
+    analysed_at DateTime('Asia/Kolkata') DEFAULT now()
+) ENGINE = MergeTree()
+PARTITION BY toYYYYMM(session_start)
+ORDER BY (case_id, msisdn, app, session_start)
+TTL ingested_at + INTERVAL 15 DAY DELETE;
+
 -- Cell locations come from the PostgreSQL cell_towers master through the
 -- dictionary forensic_logs.cell_towers_dict. The backend creates it on startup
 -- (backend/app/core/schema.py) because it needs the Postgres credentials.

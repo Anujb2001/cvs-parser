@@ -10,6 +10,9 @@ import {
   LocationProfile,
   CompanionsResult,
   ResultPage,
+  IpdrAnalysisSummary,
+  IpdrEventFilter,
+  VoipSignature,
 } from '../types/forensic';
 
 const API_BASE_URL = 'http://localhost:8001/api/v1';
@@ -131,4 +134,41 @@ export async function getCompanions(
   const response = await fetch(`${API_BASE_URL}/locations/companions?${params}`);
   if (!response.ok) throw await errorFrom(response, 'Companion search failed');
   return response.json();
+}
+
+// ---- IPDR calling-app analysis ----
+
+/** Classify the case's IPDR records by calling / messaging app (replaces the previous result). */
+export async function analyseIpdr(caseId: string): Promise<IpdrAnalysisSummary> {
+  const response = await fetch(`${API_BASE_URL}/ipdr/analyse`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ case_id: caseId }),
+  });
+  if (!response.ok) throw await errorFrom(response, 'IPDR analysis failed');
+  return response.json();
+}
+
+/** The case's last analysis result. */
+export async function getIpdrSummary(caseId: string): Promise<IpdrAnalysisSummary> {
+  const response = await fetch(`${API_BASE_URL}/ipdr/summary?${new URLSearchParams({ case_id: caseId })}`);
+  if (!response.ok) throw await errorFrom(response, 'Could not load the IPDR analysis');
+  return response.json();
+}
+
+/** App records for the Data Grid (same shape as an AI query result, paged the same way). */
+export async function getIpdrEvents(caseId: string, filter: IpdrEventFilter): Promise<AgentQueryResult> {
+  const params = new URLSearchParams({ case_id: caseId });
+  if (filter.app) params.set('app', filter.app);
+  if (filter.category) params.set('category', filter.category);
+  if (filter.msisdn) params.set('msisdn', filter.msisdn);
+  const response = await fetch(`${API_BASE_URL}/ipdr/events?${params}`);
+  if (!response.ok) throw await errorFrom(response, 'Could not load app records');
+  return response.json();
+}
+
+export async function getIpdrSignatures(): Promise<VoipSignature[]> {
+  const response = await fetch(`${API_BASE_URL}/ipdr/signatures`);
+  if (!response.ok) throw await errorFrom(response, 'Could not load app signatures');
+  return (await response.json()).signatures;
 }
