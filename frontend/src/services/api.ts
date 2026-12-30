@@ -13,6 +13,8 @@ import {
   IpdrAnalysisSummary,
   IpdrEventFilter,
   VoipSignature,
+  DestinationOwners,
+  IpOwner,
 } from '../types/forensic';
 
 const API_BASE_URL = 'http://localhost:8001/api/v1';
@@ -171,4 +173,21 @@ export async function getIpdrSignatures(): Promise<VoipSignature[]> {
   const response = await fetch(`${API_BASE_URL}/ipdr/signatures`);
   if (!response.ok) throw await errorFrom(response, 'Could not load app signatures');
   return (await response.json()).signatures;
+}
+
+// ---- Who owns a destination IP ----
+
+/** Who the case's IPDR records talk to, per owning network; ownerType filters by type. */
+export async function getDestinationOwners(caseId: string, ownerType?: string): Promise<DestinationOwners> {
+  const params = new URLSearchParams({ case_id: caseId });
+  if (ownerType !== undefined) params.set('owner_type', ownerType);
+  const response = await fetch(`${API_BASE_URL}/ipdr/destinations?${params}`);
+  if (!response.ok) throw await errorFrom(response, 'Could not load destination owners');
+  return response.json();
+}
+
+export async function lookupIpOwner(ip: string): Promise<IpOwner> {
+  const response = await fetch(`${API_BASE_URL}/ipdr/ip-owner?${new URLSearchParams({ ip: ip.trim() })}`);
+  if (!response.ok) throw await errorFrom(response, 'IP lookup failed');
+  return response.json();
 }

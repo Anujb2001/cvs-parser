@@ -301,6 +301,13 @@ def _ingest_file(
             "latitude",
             "longitude",
             "location_source",
+            "event_time",
+            "last_cell_id",
+            "network_type",
+            "roaming_circle",
+            "apn",
+            "pdp_ipv4",
+            "pdp_ipv6",
         ]
 
     elif ft_upper == "GPRS":
@@ -345,73 +352,13 @@ def _ingest_file(
     dt_target_col = "call_timestamp" if ft_upper == "CDR" else "session_start"
 
     pl_df = pl_df.with_columns(
-        pl.col(dt_target_col)
-        # Parsers already return datetimes; the string cast above renders
-        # them as "2026-07-07 13:00:51.000000", so try that format first.
-        .str.to_datetime(format="%Y-%m-%d %H:%M:%S%.f", strict=False)
-        .fill_null(
-            pl.col(dt_target_col).str.to_datetime(
-                format="%d-%m-%Y %H:%M:%S", strict=False
-            )
-        )
-        .fill_null(
-            pl.col(dt_target_col).str.to_datetime(
-                format="%d/%m/%Y %H:%M:%S", strict=False
-            )
-        )
-        .fill_null(
-            pl.col(dt_target_col).str.to_datetime(
-                format="%Y-%m-%d %H:%M:%S", strict=False
-            )
-        )
-        .fill_null(
-            pl.col(dt_target_col).str.to_datetime(
-                format="%d-%b-%Y %H:%M:%S", strict=False
-            )
-        )
-        .fill_null(
-            pl.col(dt_target_col).str.to_datetime(
-                format="%d-%m-%y %H:%M", strict=False
-            )
-        )
-        .fill_null(datetime.now())
-        .alias(dt_target_col)
+        _to_datetime(dt_target_col).fill_null(datetime.now()).alias(dt_target_col)
     )
-
-    if ft_upper in ["IPDR", "GPRS"] and "session_end" in pl_df.columns:
-        pl_df = pl_df.with_columns(
-            pl.col("session_end")
-            # Parsers already return datetimes; the string cast above renders
-            # them as "2026-07-07 13:00:51.000000", so try that format first.
-            .str.to_datetime(format="%Y-%m-%d %H:%M:%S%.f", strict=False)
-            .fill_null(
-                pl.col("session_end").str.to_datetime(
-                    format="%d-%m-%Y %H:%M:%S", strict=False
-                )
+    for col in ("session_end", "event_time"):
+        if ft_upper in ["IPDR", "GPRS"] and col in pl_df.columns:
+            pl_df = pl_df.with_columns(
+                _to_datetime(col).fill_null(pl.col(dt_target_col)).alias(col)
             )
-            .fill_null(
-                pl.col("session_end").str.to_datetime(
-                    format="%d/%m/%Y %H:%M:%S", strict=False
-                )
-            )
-            .fill_null(
-                pl.col("session_end").str.to_datetime(
-                    format="%Y-%m-%d %H:%M:%S", strict=False
-                )
-            )
-            .fill_null(
-                pl.col("session_end").str.to_datetime(
-                    format="%d-%b-%Y %H:%M:%S", strict=False
-                )
-            )
-            .fill_null(
-                pl.col("session_end").str.to_datetime(
-                    format="%d-%m-%y %H:%M", strict=False
-                )
-            )
-            .fill_null(pl.col(dt_target_col))
-            .alias("session_end")
-        )
 
     # Operator timestamps are IST wall-clock times. Mark them as such: the
     # ClickHouse driver reads naive datetimes as UTC, which would shift every
@@ -419,7 +366,7 @@ def _ingest_file(
     pl_df = pl_df.with_columns(
         [
             pl.col(c).dt.replace_time_zone("Asia/Kolkata")
-            for c in (dt_target_col, "session_end")
+            for c in (dt_target_col, "session_end", "event_time")
             if c in pl_df.columns and pl_df.schema[c] == pl.Datetime
         ]
     )
@@ -454,6 +401,10 @@ def _ingest_file(
             sanitize_ipv6
         )
         pandas_df["dest_ip_v6"] = pandas_df["dest_ip_v6"].apply(sanitize_ipv6)
+        # Same text form as the IPv6 columns, e.g. VI's expanded
+        # "2402:3a80:0ea1:ab77:0000:0000:0348:7202" -> "2402:3a80:ea1:ab77::348:7202"
+        pandas_df["pdp_ipv4"] = pandas_df["pdp_ipv4"].apply(sanitize_ipv4).fillna("")
+        pandas_df["pdp_ipv6"] = pandas_df["pdp_ipv6"].apply(sanitize_ipv6).fillna("")
 
         pandas_df["public_port"] = (
             pd.to_numeric(pandas_df["public_port"], errors="coerce")
@@ -518,6 +469,7 @@ def _ingest_file(
     excluded_cols = [
         dt_target_col,
         "session_end",
+        "event_time",
         "ipv4",
         "ipv6",
         "translated_ip",
@@ -558,6 +510,22 @@ def _ingest_file(
         )
 
     return counts, located
+
+
+def _to_datetime(col: str) -> pl.Expr:
+    """Text column -> datetime. The parsers already return datetimes, which the
+    string cast in _ingest_file renders as "2026-07-07 13:00:51.000000"; the
+    other layouts are for values the parsers left as text."""
+    expr = pl.col(col).str.to_datetime(format="%Y-%m-%d %H:%M:%S%.f", strict=False)
+    for fmt in (
+        "%d-%m-%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%d-%b-%Y %H:%M:%S",
+        "%d-%m-%y %H:%M",
+    ):
+        expr = expr.fill_null(pl.col(col).str.to_datetime(format=fmt, strict=False))
+    return expr
 
 
 def _insert_new_records(client, target_table: str, df: pd.DataFrame, case_id: str) -> dict:

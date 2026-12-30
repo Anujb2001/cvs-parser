@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, ChevronDown, ChevronRight, Loader2, MessageSquare, PhoneCall, Play, X } from 'lucide-react';
 import { DataGrid } from './DataGrid';
+import { DestinationOwners } from './DestinationOwners';
 import { analyseIpdr, getIpdrEvents, getIpdrSignatures, getIpdrSummary } from '../services/api';
 import {
   AgentQueryResult,
@@ -366,6 +367,9 @@ export const IpdrAnalysisPanel: React.FC<Props> = ({ caseId, refreshKey }) => {
         </>
       )}
 
+      {/* Works on the raw records, so it does not wait for an analysis */}
+      {hasRaw && <DestinationOwners caseId={caseId} refreshKey={refreshKey} />}
+
       {/* The rules, so an officer can say why a record was attributed to an app */}
       <div className="border-t border-slate-800 pt-3">
         <button onClick={toggleRules} className="flex items-center gap-1 text-xs text-slate-400 hover:text-slate-200">
@@ -411,7 +415,14 @@ export const IpdrAnalysisPanel: React.FC<Props> = ({ caseId, refreshKey }) => {
                         'any'
                       )}
                     </td>
-                    <td className="px-3 py-2 text-slate-400">{s.evidence}</td>
+                    <td className="px-3 py-2 text-slate-400">
+                      {s.evidence}
+                      {s.min_distinct > 0 && (
+                        <span className="block text-amber-400/80 mt-0.5">
+                          Needs {s.min_distinct}+ of these addresses from one number within 10 minutes
+                        </span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

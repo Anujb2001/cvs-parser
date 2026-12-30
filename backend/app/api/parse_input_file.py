@@ -4,6 +4,60 @@ import ipaddress
 import os
 import re
 
+# Date layouts seen in operator files, tried in this order. All are explicit:
+# pandas' own guess with dayfirst=True reads year-first dates such as Jio's
+# "2026/07/08" or "2025-04-01" as year-DAY-month, so the day and the month are
+# swapped whenever the day is 12 or less. It also guesses one layout from the
+# first value of the column, so whether a file came out right depended on its
+# first row. A year-first value never matches a day-first layout or the other
+# way round, so the order between the two groups does not matter.
+_DATETIME_FORMATS = [
+    # year first (Jio)
+    "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M",
+    # day first (Airtel, VI, Jio dumps)
+    "%d/%m/%Y %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%d.%m.%Y %H:%M:%S",
+    "%d/%m/%Y %H:%M", "%d-%m-%Y %H:%M",
+    "%d-%b-%Y %H:%M:%S", "%d-%b-%y %H:%M:%S", "%d-%b-%Y %H:%M", "%d %b %Y %H:%M:%S",
+    "%d/%m/%y %H:%M:%S", "%d-%m-%y %H:%M:%S", "%d/%m/%y %H:%M", "%d-%m-%y %H:%M",
+    # date only
+    "%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y",
+    "%d-%b-%Y", "%d-%b-%y", "%d/%m/%y", "%d-%m-%y",
+]
+
+
+def parse_datetime(values) -> pd.Series:
+    """Operator date/time text -> datetime64 (NaT when unreadable).
+
+    Use this, never pd.to_datetime(..., dayfirst=True), for operator dates:
+    see _DATETIME_FORMATS for why."""
+    s = pd.Series(values).astype("string").str.strip().str.strip("'\"")
+    # "2026-07-07 13:00:51.000" -> "2026-07-07 13:00:51"
+    s = s.str.replace(r"(\d{1,2}:\d{2}:\d{2})[.,]\d+$", r"\1", regex=True)
+    present = s.notna() & (s != "")
+    result = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
+    for fmt in _DATETIME_FORMATS:
+        todo = present & result.isna()
+        if not todo.any():
+            return result
+        result[todo] = pd.to_datetime(s[todo], format=fmt, errors="coerce")
+
+    # Anything else (e.g. "07/07/2026 09:30:55 AM"): one value at a time,
+    # year first when the value starts with a 4-digit year, else day first.
+    todo = present & result.isna()
+    if todo.any():
+        year_first = todo & s.str.match(r"^\d{4}[-/.]").fillna(False)
+        day_first = todo & ~year_first
+        if year_first.any():
+            result[year_first] = pd.to_datetime(
+                s[year_first], format="mixed", yearfirst=True, dayfirst=False, errors="coerce"
+            )
+        if day_first.any():
+            result[day_first] = pd.to_datetime(
+                s[day_first], format="mixed", dayfirst=True, errors="coerce"
+            )
+    return result
+
+
 def parse_cdr_to_dataset(filepath):
     """
     Enhanced CDR parser to handle CSV, TXT, and Excel (XLS/XLSX) files.
@@ -225,11 +279,11 @@ def parse_cdr_to_dataset(filepath):
     combined_time_col = next((orig_cols[i] for i, c in enumerate(orig_cols_lower) if 'session start time' in c), None)
     
     if combined_time_col:
-        std_df['call_timestamp'] = pd.to_datetime(df[combined_time_col], errors='coerce', dayfirst=True)
+        std_df['call_timestamp'] = parse_datetime(df[combined_time_col])
     elif date_col and time_col:
-        std_df['call_timestamp'] = pd.to_datetime(df[date_col] + ' ' + df[time_col], errors='coerce', dayfirst=True)
+        std_df['call_timestamp'] = parse_datetime(df[date_col] + ' ' + df[time_col])
     elif date_col:
-        std_df['call_timestamp'] = pd.to_datetime(df[date_col], errors='coerce', dayfirst=True)
+        std_df['call_timestamp'] = parse_datetime(df[date_col])
     else:
         std_df['call_timestamp'] = None
         
@@ -421,10 +475,11 @@ def parse_ipdr_to_dataset(filepath):
             "landline/msisdn",
             "msisdn_userid",
         ],
+        # The address the connection used. VI also gives "PDP Address
+        # IPv4/IPv6" (the addresses assigned to the phone for the session):
+        # those are kept separately in pdp_ipv4 / pdp_ipv6, see below.
         "private_ip": [
             "source_private_ipv4",
-            "pdp address ipv4",
-            "pdp address",
             "source ip address",
             "source ip",
         ],
@@ -432,8 +487,10 @@ def parse_ipdr_to_dataset(filepath):
             "translated ip address",
             "translated ip",
             "source_public_ipv4",
+            "public ip address",
         ],
-        "public_ip_v6": ["source_public_ipv6", "pdp address ipv6"],
+        # Files with one Source IP column (Jio, VI) get this from private_ip below
+        "public_ip_v6": ["source_public_ipv6"],
         "public_port": [
             "translated port",
             "source_public_port",
@@ -500,6 +557,34 @@ def parse_ipdr_to_dataset(filepath):
                     break
         std_df[std_col] = df[found_col] if found_col else None
 
+    # Columns matched by exact (lower-case) name only: short names like
+    # "rat" would otherwise match inside unrelated headers ("duration").
+    exact_mappings = {
+        # Time of this connection, when the file also has the data session's
+        # times (Airtel Event_Start_Time, Jio TIME1). Defaults to session_start.
+        "event_time": ["event_start_time", "time1 (dd/mm/yyyy hh:mm:ss)", "time1"],
+        "last_cell_id": ["last cell id", "last cgi"],
+        "network_type": ["2g/4g/5g", "rat"],
+        "roaming_circle": ["roaming circle", "roaming_circle"],
+        "apn": ["access point name", "access_point_name", "apn"],
+        "pdp_ipv4": ["pdp address ipv4"],
+        "pdp_ipv6": ["pdp address ipv6"],
+        # Port the phone used; the public port when there is no NAT (IPv6)
+        "source_port": ["source port", "source_handset_port"],
+    }
+    for std_col, names in exact_mappings.items():
+        found_col = next(
+            (orig_cols[orig_cols_lower.index(n)] for n in names if n in orig_cols_lower),
+            None,
+        )
+        std_df[std_col] = df[found_col] if found_col else None
+
+    # No NAT (IPv6, or no Translated IP): the operator leaves Translated Port
+    # empty, and the port seen on the internet is the phone's Source Port.
+    public_port_text = std_df["public_port"].astype("string").str.strip()
+    no_public_port = public_port_text.isna() | public_port_text.isin(["", "nan", "None"])
+    std_df["public_port"] = std_df["public_port"].where(~no_public_port, std_df["source_port"])
+
     # Fallback logic for IPv6 embedded in IP address columns (e.g. Jio)
     for idx in std_df.index:
         p_ip = str(std_df.at[idx, "private_ip"]) if std_df.at[idx, "private_ip"] else ""
@@ -546,18 +631,12 @@ def parse_ipdr_to_dataset(filepath):
     )
 
     if combined_start_col:
-        std_df["session_start"] = pd.to_datetime(
-            df[combined_start_col], errors="coerce", dayfirst=True
-        )
+        std_df["session_start"] = parse_datetime(df[combined_start_col])
     elif start_date_col and start_time_col:
-        std_df["session_start"] = pd.to_datetime(
-            df[start_date_col] + " " + df[start_time_col],
-            errors="coerce",
-            dayfirst=True,
-        )
+        std_df["session_start"] = parse_datetime(df[start_date_col] + " " + df[start_time_col])
     else:
         std_df["session_start"] = (
-            pd.to_datetime(df[start_date_col], errors="coerce", dayfirst=True)
+            parse_datetime(df[start_date_col])
             if start_date_col
             else None
         )
@@ -590,17 +669,16 @@ def parse_ipdr_to_dataset(filepath):
     )
 
     if combined_end_col:
-        std_df["session_end"] = pd.to_datetime(
-            df[combined_end_col], errors="coerce", dayfirst=True
-        )
+        std_df["session_end"] = parse_datetime(df[combined_end_col])
     elif end_date_col and end_time_col:
-        std_df["session_end"] = pd.to_datetime(
-            df[end_date_col] + " " + df[end_time_col],
-            errors="coerce",
-            dayfirst=True,
-        )
+        std_df["session_end"] = parse_datetime(df[end_date_col] + " " + df[end_time_col])
     else:
         std_df["session_end"] = None
+
+    # Connection time where the file has one, else the session start
+    std_df["event_time"] = parse_datetime(std_df["event_time"]).fillna(
+        pd.Series(std_df["session_start"], index=std_df.index)
+    )
 
     # =========================================================================
     # 4. TYPE CASTING & DEFAULT COLUMNS
@@ -641,6 +719,13 @@ def parse_ipdr_to_dataset(filepath):
         "operator",
         "latitude",
         "longitude",
+        "event_time",
+        "last_cell_id",
+        "network_type",
+        "roaming_circle",
+        "apn",
+        "pdp_ipv4",
+        "pdp_ipv6",
     ]
 
     for col in final_columns:
@@ -919,15 +1004,9 @@ def parse_gprs_to_dataset(filepath):
     )
 
     if start_time_col and start_date_col:
-        std_df["session_start"] = pd.to_datetime(
-            df[start_date_col] + " " + df[start_time_col],
-            errors="coerce",
-            dayfirst=True,
-        )
+        std_df["session_start"] = parse_datetime(df[start_date_col] + " " + df[start_time_col])
     elif start_time_col:
-        std_df["session_start"] = pd.to_datetime(
-            df[start_time_col], errors="coerce", dayfirst=True
-        )
+        std_df["session_start"] = parse_datetime(df[start_time_col])
     else:
         std_df["session_start"] = None
 
@@ -951,15 +1030,9 @@ def parse_gprs_to_dataset(filepath):
     )
 
     if end_time_col and end_date_col:
-        std_df["session_end"] = pd.to_datetime(
-            df[end_date_col] + " " + df[end_time_col],
-            errors="coerce",
-            dayfirst=True,
-        )
+        std_df["session_end"] = parse_datetime(df[end_date_col] + " " + df[end_time_col])
     elif end_time_col:
-        std_df["session_end"] = pd.to_datetime(
-            df[end_time_col], errors="coerce", dayfirst=True
-        )
+        std_df["session_end"] = parse_datetime(df[end_time_col])
     else:
         std_df["session_end"] = None
 
@@ -979,11 +1052,7 @@ def parse_gprs_to_dataset(filepath):
             None,
         )
         if call_date_col and call_time_col:
-            std_df["session_start"] = pd.to_datetime(
-                df[call_date_col] + " " + df[call_time_col],
-                errors="coerce",
-                dayfirst=True,
-            )
+            std_df["session_start"] = parse_datetime(df[call_date_col] + " " + df[call_time_col])
             if call_dur_col and end_time_col is None:
                 seconds = pd.to_numeric(df[call_dur_col], errors="coerce").fillna(0)
                 std_df["session_end"] = std_df["session_start"] + pd.to_timedelta(

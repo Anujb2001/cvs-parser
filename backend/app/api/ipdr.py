@@ -15,10 +15,10 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
-from app.core import result_cache
+from app.core import ip_owner, result_cache
 from app.core.config import settings
 from app.core.database import get_clickhouse_client
-from app.core.voip_signatures import as_dicts, classification_sql, lookup_sql
+from app.core.voip_signatures import as_dicts, classification_sql, distinct_columns, lookup_sql
 
 router = APIRouter()
 
@@ -40,7 +40,7 @@ EVENT_COLUMNS = [
     "case_id", "source_type", "operator", "msisdn", "imei", "imsi",
     "app", "category", "confidence", "rule_id",
     "dest_ip", "dest_port", "public_ip", "public_port",
-    "session_start", "session_end", "upload_bytes", "download_bytes",
+    "session_start", "session_end", "event_time", "upload_bytes", "download_bytes",
     "cell_id", "latitude", "longitude", "file_id", "record_hash", "ingested_at",
 ]
 
@@ -67,15 +67,22 @@ def _analyse_sql() -> str:
     values = ", ".join(
         f"{select[c]} AS {c}" if c in select else c for c in EVENT_COLUMNS
     )
+    # Rules that need several addresses within 10 minutes count them first
+    distinct = "".join(
+        f", {expr} AS {alias}" for alias, expr in distinct_columns("dst", "dest_port", "event_time")
+    )
     return f"""
         INSERT INTO {EVENTS} ({columns})
         SELECT {values}
         FROM (
             SELECT *, record_hash, {classification_sql("dst", "dest_port")} AS rule_id
             FROM (
-                SELECT *, record_hash, {DEST_ADDRESS} AS dst
-                FROM {RAW}
-                WHERE case_id = {{case_id:String}}
+                SELECT *, record_hash{distinct}
+                FROM (
+                    SELECT *, record_hash, {DEST_ADDRESS} AS dst
+                    FROM {RAW}
+                    WHERE case_id = {{case_id:String}}
+                )
             )
         )
         WHERE rule_id != ''
@@ -177,7 +184,7 @@ def _summary(client, case_id: str, just_analysed: bool = False) -> dict:
         }
         for r in q(f"""
             SELECT app, category, count() AS records, uniqExact(msisdn),
-                   toString(min(session_start)), toString(max(session_start)),
+                   toString(min(event_time)), toString(max(event_time)),
                    groupUniqArray(source_type)
             FROM {EVENTS} WHERE case_id = {{case_id:String}}
             GROUP BY app, category
@@ -193,7 +200,7 @@ def _summary(client, case_id: str, just_analysed: bool = False) -> dict:
         }
         for r in q(f"""
             SELECT msisdn, app, category, count() AS records, uniqExact(dest_ip),
-                   toString(min(session_start)), toString(max(session_start)),
+                   toString(min(event_time)), toString(max(event_time)),
                    arrayFilter(x -> x != '', groupUniqArray(5)(imei)),
                    any(source_type)
             FROM {EVENTS} WHERE case_id = {{case_id:String}}
@@ -224,6 +231,9 @@ def _summary(client, case_id: str, just_analysed: bool = False) -> dict:
 
 
 GRID_COLUMNS = [
+    # The connection's time; session_start/end are the data session's
+    # (Airtel) or IP allocation's (Jio) and can be up to 2 hours away.
+    ("time", "toString(event_time)"),
     ("session_start", "toString(session_start)"),
     ("session_end", "toString(session_end)"),
     ("msisdn", "msisdn"),
@@ -232,6 +242,11 @@ GRID_COLUMNS = [
     ("confidence", "confidence"),
     ("dest_ip", "dest_ip"),
     ("dest_port", "dest_port"),
+    # Who owns the destination: operator, ISP, cloud, CDN or app company
+    ("dest_owner", ip_owner.owner_sql("dest_ip", "owner")),
+    ("dest_owner_type", ip_owner.owner_sql("dest_ip", "kind")),
+    ("dest_asn", ip_owner.owner_sql("dest_ip", "asn")),
+    ("dest_country", ip_owner.owner_sql("dest_ip", "country")),
     ("public_ip", "public_ip"),
     ("public_port", "public_port"),
     ("upload_bytes", "upload_bytes"),
@@ -265,7 +280,7 @@ def get_events(
     sql = (
         "SELECT " + ", ".join(f"{expr} AS {name}" for name, expr in GRID_COLUMNS)
         + f" FROM {EVENTS} WHERE " + " AND ".join(filters)
-        + f" ORDER BY session_start, msisdn LIMIT {cap + 1}"
+        + f" ORDER BY event_time, msisdn LIMIT {cap + 1}"
     )
     rows = [list(r) for r in get_clickhouse_client().query(sql, parameters=params).result_rows]
     truncated = len(rows) > cap
@@ -283,6 +298,73 @@ def get_events(
         "total_rows": len(rows),
         "truncated": truncated,
     }
+
+
+@router.get("/destinations")
+def get_destinations(
+    case_id: str,
+    owner_type: Optional[str] = None,
+    limit: int = Query(300, ge=1, le=2000),
+):
+    """Who the case's IPDR records talk to, per owning network (all records,
+    not only app records): operator / ISP / cloud / CDN / app company, with
+    how many records and numbers, the busiest addresses and ports."""
+    owner_expr = ip_owner.owner_sql("dst", "owner")
+    kind_expr = ip_owner.owner_sql("dst", "kind")
+    params = {"case_id": case_id.strip()}
+    having = ""
+    if owner_type is not None:
+        having = "HAVING owner_kind = {owner_type:String}"
+        params["owner_type"] = owner_type
+    rows = get_clickhouse_client().query(f"""
+        SELECT owner AS owner_name, kind AS owner_kind, arraySort(groupUniqArray(asn)), any(country),
+               count() AS records, uniqExact(msisdn), uniqExact(dst),
+               topK(5)(dst), topK(5)(dest_port)
+        FROM (
+            SELECT msisdn, dest_port, dst,
+                   {ip_owner.owner_sql("dst", "asn")} AS asn,
+                   {owner_expr} AS owner, {kind_expr} AS kind,
+                   {ip_owner.owner_sql("dst", "country")} AS country
+            FROM (
+                SELECT msisdn, dest_port, {DEST_ADDRESS} AS dst
+                FROM {RAW} WHERE case_id = {{case_id:String}}
+            )
+            WHERE dst != ''
+        )
+        -- by owner, not ASN: Amazon, Vi and others announce several ASNs
+        GROUP BY owner, kind
+        {having}
+        ORDER BY records DESC
+        LIMIT {int(limit)}
+    """, parameters=params).result_rows
+    return {
+        "status": "SUCCESS",
+        "case_id": case_id,
+        "database": ip_owner.status(),
+        "owners": [
+            {
+                "owner": r[0] or "Unknown (not in the IP owner database)",
+                "owner_type": r[1], "asns": [a for a in r[2] if a], "country": r[3],
+                "records": r[4], "numbers": r[5], "addresses": r[6],
+                "top_addresses": r[7], "top_ports": r[8],
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.get("/ip-owner")
+def get_ip_owner(ip: str):
+    """Owner of one IP address (offline IP owner database)."""
+    result = ip_owner.lookup(ip)
+    if result is None:
+        raise HTTPException(status_code=400, detail=f"'{ip}' is not an IPv4 or IPv6 address.")
+    return result
+
+
+@router.get("/ip-owner/status")
+def get_ip_owner_status():
+    return ip_owner.status()
 
 
 @router.get("/signatures")

@@ -68,3 +68,6 @@ sampledata/
 # Offline map tiles: large, installed per station (see map_tiles/README.md)
 map_tiles/*
 !map_tiles/README.md
+# Offline IP owner database: installed per station (see ip_data/README.md)
+ip_data/*
+!ip_data/README.md

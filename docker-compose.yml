@@ -37,6 +37,9 @@ services:
         condition: service_healthy
       clickhouse_db:
         condition: service_healthy
+    volumes:
+      # Offline IP owner database (operator / ISP / cloud of an IP): see ip_data/README.md
+      - ./ip_data:/app/ip_data:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:

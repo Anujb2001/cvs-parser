@@ -84,6 +84,7 @@ cvs-parser/
 ├── scripts/clickhouse-init.sql     # ClickHouse schema for new volumes (cdr/ipdr/gprs tables + TTL)
 ├── scripts/mbtiles_to_folder.py    # Unpack a raster .mbtiles into map_tiles/ for the offline map
 ├── map_tiles/                      # Offline base-map tiles {z}/{x}/{y}.png (not in git, see its README)
+├── ip_data/                        # Offline IP owner database ip2asn-combined.tsv.gz (not in git, see its README)
 │
 ├── backend/
 │   ├── Dockerfile
@@ -249,6 +250,12 @@ Helper functions in `ingestion.py`:
 4. **Work out derived fields.**
    - *CDR:* `call_type` is decided by scanning the whole row for keywords (SMS first, then voice in/out, then data/roaming; default `VOICE_IN`). `call_timestamp` is built from a combined date-time column, or from separate date and time columns (day-first).
    - *IPDR / GPRS:* `session_start` and `session_end` come from combined or separate date/time columns. Volume columns become unsigned integers. GPRS separates IPv4 and IPv6 addresses.
+   - *IPDR only:*
+     - `event_time` is the connection's own time (Airtel `Event_Start_Time`, Jio `TIME1`); without one it is `session_start`. Airtel's session times are the data session's, and Jio's are the IP allocation's, up to 2 hours away from the connection.
+     - `public_port` is the *Translated Port*, or the *Source Port* when there is no NAT (IPv6 rows, where the operator leaves the translated columns empty).
+     - `private_ip` / `public_ip_v6` are the address the connection used (*Source IP*). Vi's *PDP Address IPv4/IPv6* (the addresses assigned to the phone for the session) go to `pdp_ipv4` / `pdp_ipv6`.
+     - Also kept: `last_cell_id` (Jio), `network_type` (2G/4G/5G), `roaming_circle`, `apn`.
+   - **Dates** are read by `parse_datetime()`, which tries explicit layouts: year-first ones (Jio: `2026/07/08`, `2025-04-01`) and day-first ones (`06/06/2026`, `07-Jul-2026`). Never use `pd.to_datetime(..., dayfirst=True)` on operator dates. It reads year-first dates as year-*day*-month, swapping day and month whenever the day is 12 or less, and it guesses one layout from the column's first value only.
 5. **Return** a DataFrame with exactly the columns that ingestion expects.
 
 The sample layouts the parsers were built against (VI IPDR, Airtel IPDR, …) are in [Data files.txt](<Data files.txt >). **To support a new operator format**, usually you only need to add its column-name spellings to the relevant `column_mappings` dictionary, and possibly a header keyword or a banner/footer phrase.
@@ -356,13 +363,18 @@ An IPDR record only says "this phone talked to IP X on port Y", but calling apps
 | Rule | App | Recognised by |
 |---|---|---|
 | `TELEGRAM_CALL` | Telegram (call) | Telegram IP ranges, ports 596–599 / 1400 (call reflectors) |
-| `WHATSAPP_CALL` | WhatsApp (call) | Meta IP ranges or an IPv6 address containing `face:b00c`, STUN/TURN ports 3478/3479/5349/5350. Messenger and Instagram calls use the same servers. |
+| `META_CALL` / `META_CALL_8080` | WhatsApp / Instagram / Messenger (call) | Meta IP ranges or an IPv6 address containing `face:b00c`, on ports 3478–3481, 5349–5350, 40000–40010 (HIGH) or 8080 (MEDIUM). The three apps use the same servers and cannot be told apart. |
 | `SIGNAL_CALL` | Signal (call) | Known Signal TURN relay addresses, any port |
+| `SIGNAL_CF_TURN` / `SIGNAL_CF_MEDIA` | Signal (likely), via Cloudflare relay | Cloudflare's relay service (turn/stun.cloudflare.com: `141.101.90.0/24`, `162.159.207.0/24`, `2a06:98c1:3200::/48`, `2606:4700:49::/48`) on 3478/5349/80, and `104.30.128.0/19` on high ports. Seen on Signal test calls, but other apps can buy the same service: MEDIUM. |
+| `ZANGI_CALL`, `SNAPCHAT_CALL` | Zangi, Snapchat (call) | Exact relay addresses from test calls (MEDIUM) |
 | `FACETIME_CALL` / `FACETIME_P2P` | FaceTime (call) | Apple ranges, or another phone's IP, on FaceTime ports 3478–3497 / 16384–16387 / 16393–16402 |
 | `GOOGLE_CALL` | Google Meet / Duo | Google STUN ports 19302–19309 |
-| `P2P_CALL` | Unknown app (direct) | The destination is another phone's IPv6 address (Airtel/Jio/Vi subscriber ranges) on a high port, i.e. call media sent directly between two phones |
+| `P2P_CALL` | Unknown app (direct) | The destination is another phone's address on a high port, i.e. call media sent directly between two phones. Subscriber IPv6 ranges, plus the operators' public IPv4 /16 networks seen in their own IPDR files (e.g. Jio `157.49.x`). |
 | `STUN_TURN_OTHER` | Unknown VoIP app | A STUN/TURN port to any other server (LOW confidence) |
 | `WHATSAPP_CHAT`, `TELEGRAM_CHAT`, `SIGNAL_CHAT` | (messaging) | The app's chat connection: the app was in use, but not necessarily a call |
+| `SNAPCHAT_IN_USE` | Snapchat (messaging, LOW) | 3 or more of the AWS servers the Snapchat app contacts, from the same number within the same 10 minutes. Each server alone is shared, so a single one does not count (`min_distinct`). |
+
+Some addresses are checked and deliberately left out, because they are shared front-ends that every phone reaches: Google `172.217.x`, Google Cloud load balancers, CloudFront. They are listed with the reason in `voip_signatures.py`.
 
 Each result records the rule that matched and a confidence: **HIGH** means app-owned IPs on the app's call ports, **MEDIUM** a strong pattern, **LOW** VoIP with the app unknown. The rules are listed in the tab under *How apps are recognised*. Records that match no rule (ordinary web traffic, push notifications on 5223/5228) are left out.
 
@@ -370,8 +382,13 @@ The analysis is one `INSERT … SELECT` inside ClickHouse into `ipdr_app_events`
 
 Limits:
 - **No byte totals per app.** Airtel repeats the whole data session's volume on every flow row of the session, so sums would count it many times over. Per-record bytes are shown in the grid.
-- **Airtel `session_start`/`session_end` are the data session's times, not the flow's.** The parser maps `Session_Start_Time`; the flow's own time is in `Event_Start_Time`, which is not stored yet.
-- **Signal** servers run on cloud providers and change, so the rule lists single confirmed addresses. Add new ones to `SIGNAL_CALL_RELAYS` / `SIGNAL_SERVICE`, rebuild the backend and re-analyse.
+- **Times** shown are `event_time`, the connection's own time. Records imported before `event_time` existed have the session start instead; re-import them (delete, then upload again) to get the connection time.
+- **App servers move.** Signal, Zangi and Snapchat run on cloud providers, so their rules list single addresses confirmed in test calls. Add new ones in `voip_signatures.py` with where and when they were seen, rebuild the backend and re-analyse.
+- **No protocol.** No operator IPDR records UDP vs TCP, so rules can use only IP, port and time.
+
+**Who owns a destination IP.** The record grid shows the network that owns each destination (`dest_owner`, `dest_owner_type`, `dest_asn`, `dest_country`). The *Destinations by owner* table, below the records, groups **all** of the case's IPDR records by owner: mobile operator, ISP, cloud / hosting, CDN, app company, phone maker or private (operator-internal) address. It also has a single-IP lookup. A mobile-operator owner means the other end was a phone on that operator, so that is the operator to ask for the subscriber, with IP, port and time.
+
+The data comes from the offline IPtoASN database in `ip_data/` (public domain; install and update it as described in [ip_data/README.md](ip_data/README.md)). On startup the backend loads it in the background, in about a minute when the file or the name list has changed. It goes into the `ip_owners` table and the `ip_owner_dict` dictionary (`IP_TRIE`, about 1 million address blocks, 150 MB). Readable names for common networks are in `KNOWN_ASNS` in [ip_owner.py](backend/app/core/ip_owner.py). The owner is the network, not its customer: "Amazon AWS" alone does not say which app.
 
 ---
 
@@ -392,6 +409,7 @@ Limits:
 | [app/api/agent.py](backend/app/api/agent.py) | LLM system prompt, Ollama call, SQL extraction, guard, execution. |
 | [app/api/analytics.py](backend/app/api/analytics.py) | Matrix and IMEI-swap queries. |
 | [app/api/ipdr.py](backend/app/api/ipdr.py) | IPDR calling-app analysis: `POST /analyse` (re-classify a case's IPDR records into `ipdr_app_events`), summary, records for the grid, signature list. One analysis per case at a time (409 otherwise). |
+| [app/core/ip_owner.py](backend/app/core/ip_owner.py) | Offline IP owner database: loads `ip_data/ip2asn-combined.tsv.gz` into ClickHouse (`ip_owners` + `IP_TRIE` dictionary `ip_owner_dict`) when the file or `KNOWN_ASNS` changed. `owner_sql()` gives the owner / type / ASN / country of an address inside a query. |
 | [app/core/voip_signatures.py](backend/app/core/voip_signatures.py) | Calling/messaging app signatures (IP ranges + ports), validated at import and turned into one ClickHouse `multiIf` expression. Tests: [tests/test_voip_signatures.py](backend/tests/test_voip_signatures.py). |
 | [app/api/locations.py](backend/app/api/locations.py) | Location profile (trail, towers, last location, night stay, day location) and companions of a number. |
 | [app/core/location_intent.py](backend/app/core/location_intent.py) | `detect_location_intent(prompt)`: number, view and date range of a location question, or `None`. Reads dates like `07-07-2026`, `2026-07-07`, `7 July 2026` and times like `10 pm`, `22:30`. Relative dates ("yesterday") are not applied, and the UI says so. |
@@ -411,6 +429,7 @@ React 18 + TypeScript + Vite + Tailwind CSS, with `lucide-react` icons. Leaflet 
 | [src/App.tsx](frontend/src/App.tsx) | The single main screen: <br>• **Header**: editable *Active Case* ID (default `CR-DELHI-2026-0089`) and the *Upload Telecom Logs* button.<br>• **AI query bar**: sends the prompt to `/agent/query` and shows the sanitised SQL that ran.<br>• **Tabs**: *Data Grid* (a table of the query result), *Link Network Graph* (placeholder) and *Cell Tower Map* (`LocationPanel`). Location answers from the query bar open the map. |
 | [src/components/DataGrid.tsx](frontend/src/components/DataGrid.tsx) | Data Grid tab. Fixed height with both scrollbars always visible, a sticky header and pinned row numbers. Only the rows in view are rendered (`@tanstack/react-virtual`). Columns are sized from their contents and can be resized by dragging the header edge. Infinite scroll: the next page is fetched from `/agent/results/{query_id}` about 300 rows before the end of what is loaded. Loaded pages are kept, so scrolling back does not refetch. |
 | [src/components/LocationPanel.tsx](frontend/src/components/LocationPanel.tsx) | Cell Tower Map tab: number/date search, summary cards (records, towers, last location, night stay, day location), the six views and their side lists, unlocated-cell warning. Also plots any AI query result that has latitude/longitude columns. |
+| [src/components/DestinationOwners.tsx](frontend/src/components/DestinationOwners.tsx) | *Destinations by owner* in the IPDR Apps tab: all IPDR records of the case per owning network (filter by type), the single-IP lookup, and which IP owner database is loaded. |
 | [src/components/IpdrAnalysisPanel.tsx](frontend/src/components/IpdrAnalysisPanel.tsx) | IPDR Apps tab: *Analyse IPDR* button, out-of-date warning, totals, Calls / Messaging / All filter, per-app and per-number tables (click to filter the records grid), and the list of recognition rules. |
 | [src/components/LocationMap.tsx](frontend/src/components/LocationMap.tsx) | Leaflet map on offline tiles (`VITE_TILE_URL`, default `/tiles/{z}/{x}/{y}.png`). Popups are built from text nodes, never HTML. |
 | [src/components/TowerImportModal.tsx](frontend/src/components/TowerImportModal.tsx) | **Cell Tower Master** dialog (header button, not tied to the active case): import tower files with per-file results (new / updated / moved / status changed / rejected, records given a location), towers per provider and circle, and a CGI lookup. |
@@ -565,6 +584,14 @@ The last result: `{ analysed, analysed_at, stale, totals: { ipdr_records, app_re
 
 App records in time order, in the same shape as `/agent/query` (first page plus `query_id` for `/agent/results/{query_id}`).
 
+### `GET /ipdr/destinations?case_id=…&owner_type=…`
+
+All IPDR records of the case grouped by the owner of the destination IP: `{ database: {loaded, installed, file, prefixes, loaded_at}, owners: [{ owner, owner_type, asns, country, records, numbers, addresses, top_addresses, top_ports }] }`. `owner_type` filters, e.g. `Mobile operator`.
+
+### `GET /ipdr/ip-owner?ip=…` and `GET /ipdr/ip-owner/status`
+
+The owner of one address: `{ ip, owner, kind, asn, country }`, with `owner` = `''` when it is not in the database (400 when `ip` is not an address). The status gives which file is loaded and when.
+
 ### `GET /ipdr/signatures`
 
 The recognition rules in the order they are tried.
@@ -623,7 +650,7 @@ cd frontend && npx tsc --noEmit && npm run build
 
 **Coding standards** (from [CLAUDE.md](CLAUDE.md)): Python follows PEP 8 (`black`, `ruff`). TypeScript uses `strict` mode with functional components. Git history stays local during air-gapped operations.
 
-**Tests:** there is no automated test suite yet (`backend/tests/` does not exist).
+**Tests:** `docker compose exec backend_api pytest` runs [backend/tests/](backend/tests/): the IPDR parser per operator, date parsing, and the calling-app signatures. The signature tests need the ClickHouse service and are skipped without it.
 
 ---
 
