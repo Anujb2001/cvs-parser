@@ -60,6 +60,26 @@ RECORD_KEY_COLUMNS = {
 }
 
 
+# IPDR columns added after the first release. Not part of RECORD_KEY_COLUMNS,
+# so records stored before they existed are still recognised as duplicates.
+#   event_time:   time of this connection (Airtel Event_Start_Time, Jio TIME1).
+#                 session_start/end are the data session's (Airtel) or the IP
+#                 allocation's (Jio) times, up to 2 h away. Defaults to
+#                 session_start, which is the connection's time for VI.
+#   last_cell_id: cell at the end of the session (Jio)
+#   pdp_ipv4/v6:  addresses assigned to the phone for the session (VI), as
+#                 opposed to private_ip / public_ip_v6, the ones the connection used
+IPDR_EXTRA_COLUMNS = [
+    ("event_time", "event_time DateTime('Asia/Kolkata') DEFAULT session_start"),
+    ("last_cell_id", "last_cell_id String DEFAULT ''"),
+    ("network_type", "network_type LowCardinality(String) DEFAULT ''"),
+    ("roaming_circle", "roaming_circle LowCardinality(String) DEFAULT ''"),
+    ("apn", "apn LowCardinality(String) DEFAULT ''"),
+    ("pdp_ipv4", "pdp_ipv4 String DEFAULT ''"),
+    ("pdp_ipv6", "pdp_ipv6 String DEFAULT ''"),
+]
+
+
 def record_hash_column(table: str) -> str:
     """Column computed by ClickHouse on insert. A tuple is hashed because
     cityHash64 of separate arguments is NULL when any of them is NULL."""
@@ -101,7 +121,8 @@ CREATE_IPDR_TABLE = f"""
         latitude Nullable(Float64),
         longitude Nullable(Float64),
         location_source LowCardinality(String) DEFAULT '',
-        {record_hash_column("ipdr_records")}
+        {record_hash_column("ipdr_records")},
+        {", ".join(definition for _, definition in IPDR_EXTRA_COLUMNS)}
     ) ENGINE = MergeTree()
     PARTITION BY toYYYYMM(session_start)
     PRIMARY KEY (case_id, dest_ip, session_start)
@@ -114,6 +135,10 @@ CREATE_IPDR_TABLE = f"""
 # app/core/voip_signatures.py). Rebuilt per case by POST /ipdr/analyse.
 # ingested_at is copied from the IPDR record, so a result expires with the
 # record it came from.
+# Time of the connection (ipdr_records.event_time). Added after the first
+# release; results stored before it read session_start.
+APP_EVENT_TIME_COLUMN = "event_time DateTime('Asia/Kolkata') DEFAULT session_start"
+
 CREATE_IPDR_APP_EVENTS_TABLE = f"""
     CREATE TABLE IF NOT EXISTS {DB}.ipdr_app_events (
         case_id String,
@@ -132,6 +157,7 @@ CREATE_IPDR_APP_EVENTS_TABLE = f"""
         public_port UInt16,
         session_start DateTime('Asia/Kolkata'),
         session_end DateTime('Asia/Kolkata'),
+        {APP_EVENT_TIME_COLUMN},
         upload_bytes UInt64,
         download_bytes UInt64,
         cell_id String,
@@ -194,6 +220,15 @@ def _migrate_table(client, table: str, source_type_after: str) -> None:
         client.command(f"ALTER TABLE {DB}.{table} MATERIALIZE COLUMN record_hash")
         logger.info("%s: added record_hash", table)
 
+    if table == "ipdr_records":
+        for name, definition in IPDR_EXTRA_COLUMNS:
+            if name not in columns:
+                client.command(f"ALTER TABLE {DB}.{table} ADD COLUMN {definition}")
+                logger.info("%s: added %s", table, name)
+        if "event_time" not in columns:
+            # Store session_start for existing rows (their best available time)
+            client.command(f"ALTER TABLE {DB}.{table} MATERIALIZE COLUMN event_time")
+
     if "TTL ingested_at" not in _create_query(client, table):
         client.command(f"ALTER TABLE {DB}.{table} MODIFY TTL {RETENTION_TTL}")
         logger.info("%s: retention now counts from ingested_at", table)
@@ -231,6 +266,10 @@ def apply_clickhouse_migrations() -> None:
         client = get_clickhouse_client()
         client.command(CREATE_IPDR_TABLE)
         client.command(CREATE_IPDR_APP_EVENTS_TABLE)
+        client.command(
+            f"ALTER TABLE {DB}.ipdr_app_events ADD COLUMN IF NOT EXISTS "
+            f"{APP_EVENT_TIME_COLUMN} AFTER session_end"
+        )
         for table, source_type_after in RECORD_TABLES.items():
             _migrate_table(client, table, source_type_after)
         client.command(_tower_dictionary_ddl())

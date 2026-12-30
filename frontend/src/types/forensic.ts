@@ -304,4 +304,47 @@ export interface VoipSignature {
   networks: string[];
   ports: string[];
   evidence: string;
+  /** >0: counts only when the number reached this many of the rule's addresses within 10 minutes. */
+  min_distinct: number;
+}
+
+// ---- Who owns a destination IP (offline IP owner database) ----
+
+export interface IpOwnerStatus {
+  loaded: boolean;
+  /** The file is in ip_data/ (it may still be loading). */
+  installed: boolean;
+  file: string | null;
+  prefixes: number;
+  loaded_at: string | null;
+}
+
+export interface IpOwner {
+  ip: string;
+  /** '' when the address is not in the database. */
+  owner: string;
+  /** Mobile operator, ISP, Cloud / hosting, CDN, App / service company, Phone maker, Private network, or ''. */
+  kind: string;
+  asn: number;
+  country: string;
+}
+
+export interface DestinationOwner {
+  owner: string;
+  owner_type: string;
+  asns: number[];
+  country: string;
+  records: number;
+  numbers: number;
+  addresses: number;
+  top_addresses: string[];
+  top_ports: number[];
+}
+
+export interface DestinationOwners {
+  status: string;
+  case_id: string;
+  database: IpOwnerStatus;
+  /** Most records first. */
+  owners: DestinationOwner[];
 }

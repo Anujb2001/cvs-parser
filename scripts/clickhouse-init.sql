@@ -62,7 +62,15 @@ CREATE TABLE IF NOT EXISTS forensic_logs.ipdr_records (
     location_source LowCardinality(String) DEFAULT '', -- FILE | TOWER_DB | '' (not found yet)
     -- Identifies a record within a case; re-imported duplicates are skipped.
     -- Keep in step with RECORD_KEY_COLUMNS in backend/app/core/schema.py.
-    record_hash UInt64 MATERIALIZED cityHash64(tuple(case_id, source_type, operator, msisdn, private_ip, public_ip, public_ip_v6, public_port, dest_ip, dest_ip_v6, dest_port, session_start, session_end, upload_bytes, download_bytes, imei, imsi, cell_id))
+    record_hash UInt64 MATERIALIZED cityHash64(tuple(case_id, source_type, operator, msisdn, private_ip, public_ip, public_ip_v6, public_port, dest_ip, dest_ip_v6, dest_port, session_start, session_end, upload_bytes, download_bytes, imei, imsi, cell_id)),
+    -- Not part of record_hash (see IPDR_EXTRA_COLUMNS in backend/app/core/schema.py)
+    event_time DateTime('Asia/Kolkata') DEFAULT session_start, -- time of this connection (Airtel Event_Start_Time, Jio TIME1)
+    last_cell_id String DEFAULT '',                      -- cell at the end of the session (Jio)
+    network_type LowCardinality(String) DEFAULT '',      -- 2G / 4G / 5G
+    roaming_circle LowCardinality(String) DEFAULT '',
+    apn LowCardinality(String) DEFAULT '',               -- e.g. airtelgprs.com, airteliot.com, jionet
+    pdp_ipv4 String DEFAULT '',                          -- addresses assigned to the phone for the session (VI)
+    pdp_ipv6 String DEFAULT ''
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(session_start)
 PRIMARY KEY (case_id, dest_ip, session_start)
@@ -132,6 +140,7 @@ CREATE TABLE IF NOT EXISTS forensic_logs.ipdr_app_events (
     public_port UInt16,
     session_start DateTime('Asia/Kolkata'),
     session_end DateTime('Asia/Kolkata'),
+    event_time DateTime('Asia/Kolkata') DEFAULT session_start, -- time of the connection
     upload_bytes UInt64,
     download_bytes UInt64,
     cell_id String,

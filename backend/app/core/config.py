@@ -40,4 +40,7 @@ class Settings(BaseSettings):
     AGENT_RESULT_CACHE_SIZE: int = 4
     AGENT_RESULT_TTL_SECONDS: int = 1800
 
+    # Offline IP owner database (IPtoASN), mounted from ip_data/: see ip_data/README.md
+    IP_OWNER_FILE: str = "/app/ip_data/ip2asn-combined.tsv.gz"
+
 settings = Settings()

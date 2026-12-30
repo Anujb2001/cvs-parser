@@ -7,6 +7,7 @@ from app.core.config import settings
 from app.core import database
 from app.core.database import init_postgres_pool
 from app.core.schema import apply_clickhouse_migrations, apply_postgres_migrations
+from app.core.ip_owner import load_ip_owners
 from app.api import ingestion, analytics, agent, towers, locations, ipdr
 
 @asynccontextmanager
@@ -19,6 +20,10 @@ async def lifespan(app: FastAPI):
     await apply_postgres_migrations(database.postgres_pool)
     await asyncio.to_thread(apply_clickhouse_migrations)
 
+    # IP owner database: loads in the background (about a minute when the
+    # file is new or changed); lookups return '' until it is ready.
+    ip_owner_task = asyncio.create_task(asyncio.to_thread(load_ip_owners))
+
     # Warm up the local LLM in the background: on CPU this takes ~2 min, and
     # the API must be able to serve ingestion requests in the meantime.
     warmup_task = None
@@ -29,6 +34,8 @@ async def lifespan(app: FastAPI):
 
     if warmup_task and not warmup_task.done():
         warmup_task.cancel()
+    if not ip_owner_task.done():
+        ip_owner_task.cancel()
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
