@@ -86,8 +86,8 @@ CREATE TABLE IF NOT EXISTS forensic_logs.gprs_records (
     msisdn String,
     
     -- IP Allocation (IPv4 & IPv6 Dual-Stack)
-    ipv4 Nullable(IPv4),             -- Local IPv4 (e.g., 100.81.113.225)
-    ipv6 Nullable(IPv6),             -- Local IPv6 (e.g., 2401:4900:5f13:1026::)
+    ipv4 Nullable(IPv4),             -- Local IPv4 (e.g., 100.64.0.1)
+    ipv6 Nullable(IPv6),             -- Local IPv6 (e.g., 2001:db8::1)
     translated_ip Nullable(IPv4),    -- CGNAT Public IPv4
     translated_port UInt16,          -- NAT Public Port
     destination_ip Nullable(IPv4),   -- External Target IPv4

@@ -105,16 +105,10 @@ SNAPCHAT_SERVICE = (
     "13.200.106.188/32", "43.204.188.144/32", "43.205.152.43/32",
     "44.202.21.27/32", "3.210.25.111/32", "3.11.7.191/32",
 )
-# Checked and deliberately NOT used: shared front-ends that every phone
-# reaches for many services, so they would tag almost everyone.
-#   172.217.26.115 (given as storage.signal.org), 172.217.115.4,
-#   172.217.119.4: Google front-ends
-#   35.190.43.134, 35.244.195.33, 35.241.16.93: Google Cloud load balancers
-#     (reached by 180 / 137 / 24 numbers in one case's tower dumps)
-#   3.163.238.4: Amazon CloudFront CDN
-# Listed as Snapchat but Telegram's own ranges (covered by TELEGRAM below):
-#   91.108.56.152, 91.108.56.181, 91.108.23.100, 149.154.167.41,
-#   149.154.175.50, 149.154.175.51
+# Deliberately NOT used: shared front-ends that every phone reaches for many
+# services (Google front-ends and load balancers, Amazon CloudFront). They
+# would tag almost everyone. Some addresses listed elsewhere as Snapchat are in
+# Telegram's own ranges and are covered by TELEGRAM.
 
 # Apple (FaceTime relays)
 APPLE = ("17.0.0.0/8", "2403:300::/32", "2620:149::/32")

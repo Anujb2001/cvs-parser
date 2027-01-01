@@ -114,7 +114,7 @@ def prepare_batch(
         out[col] = _text(df[col])
     if file_type == "IPDR":
         # Same text form as the IPv6 columns, e.g. Vi's expanded
-        # "2402:3a80:0ea1:ab77:0000:0000:0348:7202" -> "2402:3a80:ea1:ab77::348:7202"
+        # "2001:0db8:0004:0000:0000:0000:0348:7202" -> "2001:db8:4::348:7202"
         out["pdp_ipv4"] = valid_ipv4(out["pdp_ipv4"]).fillna("")
         out["pdp_ipv6"] = _map_unique(out["pdp_ipv6"], sanitize_ipv6).fillna("")
     for col in spec["ipv4"]:

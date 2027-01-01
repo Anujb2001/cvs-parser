@@ -52,7 +52,7 @@ def test_addresses():
         pd.Series(["1.2.3.4", " 10.0.0.1 ", "0.0.0.0", "256.1.1.1", "1.2.3", "01.2.3.4", "", None, "::1"])
     )
     assert list(found.where(found.notna(), None)) == ["1.2.3.4", "10.0.0.1"] + [None] * 7
-    assert sanitize_ipv6("2402:3a80:0ea1:ab77:0000:0000:0348:7202") == "2402:3a80:ea1:ab77::348:7202"
+    assert sanitize_ipv6("2001:0db8:0004:0000:0000:0000:0348:7202") == "2001:db8:4::348:7202"
     assert sanitize_ipv6("1.2.3.4") is None
 
 

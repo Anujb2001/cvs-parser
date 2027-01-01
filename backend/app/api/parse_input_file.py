@@ -156,7 +156,7 @@ def _transform_cdr(df: pd.DataFrame) -> pd.DataFrame:
         'operator': ['operator', 'network', 'roam nw', 'circle'],
         'raw_call_type': ['call type', 'call_type'],
         'raw_service_type': ['service type', 'service_type'],
-        # Airtel: "28.606533/76.974095" for the first cell
+        # Airtel: "28.600100/77.200100" for the first cell
         'cgi_latlong': ['first cgi lat/long'],
     }
     

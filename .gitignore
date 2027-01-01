@@ -65,6 +65,11 @@ Thumbs.db
 data/
 *.csv
 sampledata/
+# Real operator records: never commit
+Data files.txt*
+*.xlsx
+*.xls
+*.xlsb
 # Offline map tiles: large, installed per station (see map_tiles/README.md)
 map_tiles/*
 !map_tiles/README.md

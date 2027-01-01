@@ -43,8 +43,8 @@ LAT_MIN, LAT_MAX = 6.0, 38.0
 LON_MIN, LON_MAX = 68.0, 98.0
 
 # A CGI as operators write it: Indian MCC (404/405/406) followed by hex digits
-# (Jio "4058720281130", VI "404012100510121"), or dash-separated
-# MCC-MNC-LAC-CI (Airtel "404-10-202-44878"). Requiring the MCC keeps phone
+# (Jio "4058720000001", VI "404012100500001"), or dash-separated
+# MCC-MNC-LAC-CI (Airtel "404-10-100-1001"). Requiring the MCC keeps phone
 # numbers, which start continuation rows of damaged records, from passing as CGIs.
 CGI_RE = re.compile(r"^40[456][0-9A-Fa-f]{9,17}$|^40[456]-\d{2,3}-[0-9A-Fa-f]+-[0-9A-Fa-f]+$")
 DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")

@@ -1,7 +1,7 @@
 """IPDR parser (app/api/parse_input_file.py): dates, ports and addresses per operator.
 
-Each file below has the operator's real header (from sampledata/) and rows
-picked to show one problem the parser used to have:
+Each file below has the operator's column layout and made-up rows (never real
+records: this repository can be public) that show one problem the parser used to have:
   - Jio dates are year first ("2026/07/08"): read as day first they swapped
     day and month whenever the day was 12 or less.
   - Jio / VI IPv6 rows have no Translated Port: the Source Port is the public one.
@@ -20,34 +20,34 @@ AIRTEL = """BHARTI AIRTEL LTD
 
 HARYANA
 
-Dynamic IPDR OF CELL ID : 404-96-2400-55762 from 07-Jul-2026 08:00:00 to 07-Jul-2026 12:00:00
+Dynamic IPDR OF CELL ID : 404-96-100-1001 from 07-Jul-2026 08:00:00 to 07-Jul-2026 12:00:00
 
 MSISDN_userID,IMEI,IMSI,Downlink_Vol,Uplink_Vol,Event_Start_Time,Session_Start_Time,Session_End_Time,Pre_Post,Roaming_Circle,ICR_Operator_Name,Home_Circle,Source_Public_IPv4,Source_Public_IPv6,Source_Public_Port,Destination_IP4,Destination_IP6,Destination_Port,Source_Private_IPV4,Source_Handset_Port,Duration,Charging_ID,Access_Point_Name,PACO_GW_IP,2g/4g/5g,  CGI Latitude, CGI Longitude, CGI
-9217763524,8620800804183937,404100654000070,456306,143112,01-Jun-2026 00:06:06,01-Jun-2026 00:02:02,01-Jun-2026 00:07:09,Pre,DELHI,,DELHI,106.219.226.217,2401:4900:a133:5ba5:a024:2014:86be:279b,60222,151.101.65.44,,443,100.73.6.217,60222,307,1800607492,airtelgprs.com,106.209.230.227,5G,28.818017,77.162025,404-10-2311-243908620
-9217763524,8620800804183937,404100654000070,456306,143112,01-Jun-2026 00:06:24,01-Jun-2026 00:02:02,01-Jun-2026 00:07:09,Pre,DELHI,,DELHI,,2401:4900:a133:5ba5:a024:2014:86be:279b,37270,,2a03:2880:f315:8d:face:b00c:0:2,443,,37270,307,1800607492,airtelgprs.com,106.209.230.227,5G,28.818017,77.162025,404-10-2311-243908620
+9876500001,3500000000000011,404100000000001,1000,2000,01-Jun-2026 00:06:06,01-Jun-2026 00:02:02,01-Jun-2026 00:07:09,Pre,DELHI,,DELHI,203.0.113.10,2001:db8:1::10,40001,198.51.100.1,,443,100.64.0.10,40001,307,1000000001,airtelgprs.com,203.0.113.1,5G,28.600100,77.200100,404-10-100-1001
+9876500001,3500000000000011,404100000000001,1000,2000,01-Jun-2026 00:06:24,01-Jun-2026 00:02:02,01-Jun-2026 00:07:09,Pre,DELHI,,DELHI,,2001:db8:1::10,40002,,2001:db8:ffff::2,443,,40002,307,1000000001,airtelgprs.com,203.0.113.1,5G,28.600100,77.200100,404-10-100-1001
 
  This is System generated report, and needs no signature.
 """
 
 JIO = """Name of Person/Organization,Address,Contact No.,Alternate Contact No.,E-mail Address,Landline/MSISDN/MDN/Leased Circuit ID for Internet Access,User Id for internet Access based on authentication,Source IP Address,Source Port,Translated IP Address,Translated Port,Destination IP Address,Destination Port,Static/Dynamic IP Address Allocation,IST Start Time of Public IP address allocation (hh:mm:ss),IST End Time of Public IP address allocation (hh:mm:ss),Start Date of Public IP Address allocation (dd/mm/yyyy),End Date of Public IP address allocation (dd/mm/yyyy),Source MAC-ID Address/Other device Identification number,IMSI,PGW IP address,Access Point Name,First CELL ID,Last CELL ID,TIME1 (dd/MM/yyyy HH:mm:ss),Session Duration (Seconds),Data Volume Up Link,Data Volume Down Link,Roaming Circle Indicator,Roaming Circle,SIM Type
-"","","","","",918761050955,918761050955,2409:40d6:100a:426:2c08:6a38:2d7b:8fd3,55412,"","",2606:4700:90c1:bcdf:66a8:553:16e6:1582,443,DYNAMIC,09:30:55,09:45:10,2026/07/08,2026/07/08,359886438459926,405855001615096,2405:0200:5209:20:3903:0:2:18,jionet,4058580026c10,4058580099312,2026/07/08 09:31:40,14.253,0,0,ROAM,Haryana,""
-"","","","","",918930414299,918930414299,10.39.145.41,46342,157.33.59.94,46350,49.44.79.236,443,DYNAMIC,09:01:12,09:31:12,2026/12/05,2026/12/05,867096058064791,405858082153927,2405:200:33a:eeee:10:3707:0:1,jionet,4058580026c10,405858012e924,2026/12/05 09:10:09,6,6342864,84458297,HOME,Haryana,""
+"","","","","",919876500002,919876500002,2001:db8:2::20,40003,"","",2001:db8:ffff::3,443,DYNAMIC,09:30:55,09:45:10,2026/07/08,2026/07/08,350000000000022,405850000000002,2001:db8:fe::1,jionet,4058580000a10,4058580000a20,2026/07/08 09:31:40,14.253,0,0,ROAM,Haryana,""
+"","","","","",919876500003,919876500003,10.0.0.30,40004,203.0.113.30,40005,198.51.100.3,443,DYNAMIC,09:01:12,09:31:12,2026/12/05,2026/12/05,350000000000033,405850000000003,2001:db8:fe::2,jionet,4058580000a10,4058580000b20,2026/12/05 09:10:09,6,3000,4000,HOME,Haryana,""
 """
 
 VI = """VIL Call Data Records
 
-CELLID:-404012100520291
+CELLID:-404012100500001
 Report Type:-DOT Report
 From Date:-2026-06-06
 From Time:-00:00:00
 Till Date:-2026-06-06
 Till Time:-23:59:59
-AuditId:-134266585_166928891_DOT
+AuditId:-100000001_100000002_DOT
 Report Date:-2026-07-11 13:36:29
 
 SR.NO.,IMSI,IMEI,MSISDN,MAC ID,Source IP,Source Port,Destination IP,Destination Port,Translated IP,Translated Port,First Cell ID-Name/Location,Session Start date & time,Session End date & time,Duration in sec,Data Volume Uplink,Data Volume Downlink,PGW IP address,Charging ID,Access Point Name,PDP Address IPv4,PDP Address IPv6,CGI-ld,RAT,PDP-type,ESIM,IP_TYPE
-908,404014654948140,3550185328006014,9466622025,"",2402:3a80:ea1:ab77:448b:c9ea:b5d3:c33a,49843,17.57.172.14,443,"","",404012100520291,06/06/2026 12:31:06,06/06/2026 12:33:15,129,178481,363848,203.88.18.95,1710247551,iphone,10.172.154.72,2402:3a80:0ea1:ab77:0000:0000:0348:7202,404012100520291,4G,IPv4v6,N,DYNAMIC
-197,405752722074635,8652170688565578,8877924236,"",10.154.138.42,1171,223.5.5.5,9918,42.106.137.190,9918,404012100520291,06/06/2026 10:39:44,06/06/2026 10:41:05,92,0,1467,203.88.31.51,1611718549,www,10.154.138.42,2402:3a80:0f35:d6a0:0678:5634:1232:5476,404012100520291,2G,IPv4v6,N,DYNAMIC
+1,404010000000004,3500000000000044,9876500004,"",2001:db8:4::40,40006,198.51.100.4,443,"","",404012100500001,06/06/2026 12:31:06,06/06/2026 12:33:15,129,5000,6000,203.0.113.4,1000000004,iphone,10.0.0.40,2001:db8:4::41,404012100500001,4G,IPv4v6,N,DYNAMIC
+2,405750000000005,3500000000000055,9876500005,"",10.0.0.50,1050,198.51.100.5,1051,203.0.113.50,1051,404012100500001,06/06/2026 10:39:44,06/06/2026 10:41:05,92,0,1467,203.0.113.5,1000000005,www,10.0.0.50,2001:db8:5::50,404012100500001,2G,IPv4v6,N,DYNAMIC
 
 Note :- This is a System generated Report.
 """
@@ -100,15 +100,15 @@ def test_jio(tmp_path):
     assert v6["event_time"] == ts("2026-07-08 09:31:40")  # TIME1
 
     # IPv6, no NAT: Source Port; IPv4 behind NAT: Translated Port
-    assert v6["public_port"] == 55412
-    assert v4["public_port"] == 46350
-    assert v6["public_ip_v6"] == "2409:40d6:100a:426:2c08:6a38:2d7b:8fd3"
-    assert v4["public_ip"] == "157.33.59.94"
+    assert v6["public_port"] == 40003
+    assert v4["public_port"] == 40005
+    assert v6["public_ip_v6"] == "2001:db8:2::20"
+    assert v4["public_ip"] == "203.0.113.30"
 
-    assert v6["last_cell_id"] == "4058580099312"
+    assert v6["last_cell_id"] == "4058580000a20"
     assert v6["roaming_circle"] == "Haryana"
     assert v6["apn"] == "jionet"
-    assert v6["imei"] == "359886438459926"
+    assert v6["imei"] == "350000000000022"
 
 
 def test_vi(tmp_path):
@@ -117,22 +117,22 @@ def test_vi(tmp_path):
     v6, v4 = df.iloc[0], df.iloc[1]
 
     # The address the connection used, not the PDP (assigned) addresses
-    assert v6["private_ip"] == "2402:3a80:ea1:ab77:448b:c9ea:b5d3:c33a"
-    assert v6["public_ip_v6"] == "2402:3a80:ea1:ab77:448b:c9ea:b5d3:c33a"
-    assert v4["private_ip"] == "10.154.138.42"
+    assert v6["private_ip"] == "2001:db8:4::40"
+    assert v6["public_ip_v6"] == "2001:db8:4::40"
+    assert v4["private_ip"] == "10.0.0.50"
     assert pd.isna(v4["public_ip_v6"])  # an IPv4 connection
     # PDP addresses are kept, in their own columns
-    assert v6["pdp_ipv4"] == "10.172.154.72"
-    assert v6["pdp_ipv6"] == "2402:3a80:0ea1:ab77:0000:0000:0348:7202"
+    assert v6["pdp_ipv4"] == "10.0.0.40"
+    assert v6["pdp_ipv6"] == "2001:db8:4::41"
 
-    assert v6["public_port"] == 49843  # no Translated Port: Source Port
-    assert v4["public_port"] == 9918
-    assert v4["public_ip"] == "42.106.137.190"
+    assert v6["public_port"] == 40006  # no Translated Port: Source Port
+    assert v4["public_port"] == 1051
+    assert v4["public_ip"] == "203.0.113.50"
 
     assert v6["session_start"] == ts("2026-06-06 12:31:06")
     assert v6["event_time"] == v6["session_start"]  # VI rows are one connection each
     assert v6["network_type"] == "4G"
-    assert v6["cell_id"] == "404012100520291"
+    assert v6["cell_id"] == "404012100500001"
 
 
 def test_airtel(tmp_path):
@@ -142,10 +142,10 @@ def test_airtel(tmp_path):
 
     assert row["session_start"] == ts("2026-06-01 00:02:02")  # data session
     assert row["event_time"] == ts("2026-06-01 00:06:06")  # this connection
-    assert row["public_port"] == 60222
-    assert row["private_ip"] == "100.73.6.217"
+    assert row["public_port"] == 40001
+    assert row["private_ip"] == "100.64.0.10"
     assert row["network_type"] == "5G"
     assert row["apn"] == "airtelgprs.com"
     assert row["roaming_circle"] == "DELHI"
-    assert float(row["latitude"]) == pytest.approx(28.818017)
-    assert v6["dest_ip_v6"] == "2a03:2880:f315:8d:face:b00c:0:2"
+    assert float(row["latitude"]) == pytest.approx(28.600100)
+    assert v6["dest_ip_v6"] == "2001:db8:ffff::2"

@@ -34,7 +34,7 @@ LAT, LON = 28.60, 77.20
 METRE = 1 / 111_195  # degrees of latitude
 
 
-def row(number, event="00:06:06", ip="106.219.10.7", port=40000, v6="", dst="151.101.65.44", dport=443,
+def row(number, event="00:06:06", ip="106.219.10.7", port=40000, v6="", dst="198.51.100.1", dport=443,
         imei=IMEI_A, metres=0, cell="404-10-1-1", start="00:00:00", end="00:30:00", lat=None):
     day = "01-Jun-2026 "
     lat = LAT + metres * METRE if lat is None else lat

@@ -8,7 +8,7 @@ An offline, air-gapped platform for analysing telecom records received from oper
 
 The whole stack runs in Docker on a local machine (WSL 2 / Ubuntu). It needs no internet connection at runtime.
 
-> Design documents in this repo: [CLAUDE.md](CLAUDE.md) (architecture rules), [BuissnessRequirment.md](BuissnessRequirment.md) (business requirements), [SSR.md](SSR.md) (system requirements), [specs/Plateform.md](specs/Plateform.md) (feature spec), [Data files.txt](<Data files.txt >) (sample operator file layouts) and [Prompt Notes.md](<Prompt Notes.md>) (data-source notes). This README describes **what the code does today**. Where the code differs from those documents, see [Current status & known issues](#current-status--known-issues).
+> Design documents in this repo: [CLAUDE.md](CLAUDE.md) (architecture rules), [BuissnessRequirment.md](BuissnessRequirment.md) (business requirements), [SSR.md](SSR.md) (system requirements), [specs/Plateform.md](specs/Plateform.md) (feature spec) and [Prompt Notes.md](<Prompt Notes.md>) (data-source notes). This README describes **what the code does today**. Where the code differs from those documents, see [Current status & known issues](#current-status--known-issues).
 
 ---
 
@@ -129,7 +129,7 @@ cvs-parser/
 │       ├── services/api.ts         # fetch() wrappers for the backend
 │       └── types/forensic.ts       # Shared TypeScript types
 │
-└── *.md / Data files.txt           # Requirements, specs, sample operator formats
+└── *.md                            # Requirements and specs
 ```
 
 ---
@@ -243,7 +243,7 @@ Uploading the same file twice, or two files that overlap, does not store a recor
    - **Dates** are read by `parse_datetime()`, which tries explicit layouts: year-first ones (Jio: `2026/07/08`, `2025-04-01`) and day-first ones (`06/06/2026`, `07-Jul-2026`). Never use `pd.to_datetime(..., dayfirst=True)` on operator dates. It reads year-first dates as year-*day*-month, swapping day and month whenever the day is 12 or less, and it guesses one layout from the column's first value only.
 5. **Return** a DataFrame with exactly the columns that ingestion expects.
 
-The sample layouts the parsers were built against (VI IPDR, Airtel IPDR, …) are in [Data files.txt](<Data files.txt >). **To support a new operator format**, usually you only need to add its column-name spellings to the relevant `column_mappings` dictionary, and possibly a header keyword or a banner/footer phrase.
+Operator sample files hold real subscribers' records: keep them in `sampledata/` (git-ignored) and never commit them. The tests show each operator's layout with made-up rows. **To support a new operator format**, usually you only need to add its column-name spellings to the relevant `column_mappings` dictionary, and possibly a header keyword or a banner/footer phrase.
 
 ### 3. AI agent (Text-to-SQL)
 
@@ -696,7 +696,7 @@ The design documents describe the finished platform. These items are where the c
 **Bugs**
 - **`caller_id` means different things per operator.** Airtel and VI CDRs put the target in `caller_id`, whatever the call direction; for incoming Jio calls it is in `receiver_id`. The searches handle this (`CDR_SUBJECT` in records.py); SQL written by the AI agent may not.
 - **Phone numbers are stored as the operator wrote them.** The searches compare the clean form (numbers.py); SQL written by the AI agent may miss a spelling.
-- **Cell IDs are matched to the tower master exactly (ignoring case), with no format conversion.** Jio IPDR files give 15-character cell IDs (`40585810b054000`), while Jio CDRs and the Jio tower file use 13 (`4058580174015`). Whether they can be mapped is unverified: it needs a tower file for the same circle. Airtel uses `404-10-202-44878`; its Delhi and Haryana tower files import. No VI tower file has been tested yet.
+- **Cell IDs are matched to the tower master exactly (ignoring case), with no format conversion.** Jio IPDR files give 15-character cell IDs (`405858000000001`), while Jio CDRs and the Jio tower file use 13 (`4058580000001`). Whether they can be mapped is unverified: it needs a tower file for the same circle. Airtel uses `404-10-100-1001`; its Delhi and Haryana tower files import. No VI tower file has been tested yet.
 - **Searches over one very large case take seconds.** With 7 million records in one case on a laptop: area search about 10 s, phones with several SIMs about 15 s.
 - Older installs may still have an empty table named `forensic_logsipdr_records` (from an old typo in the init script). It is unused and safe to drop.
 - **Ollama env var name.** `docker-compose.yml` sets `OLLAMA_BASE_URL`, but the code reads `OLLAMA_HOST`. It works only because the default value happens to be the same.
