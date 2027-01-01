@@ -23,7 +23,7 @@ function autoWidths(columns: string[], rows: any[][]): number[] {
   const sample = rows.slice(0, 200);
   return columns.map((col, i) => {
     const chars = Math.max(col.length + 2, ...sample.map((r) => cellText(r[i]).length));
-    return Math.min(MAX_AUTO_WIDTH, Math.max(MIN_WIDTH, Math.round(chars * 7.2 + 24)));
+    return Math.min(MAX_AUTO_WIDTH, Math.max(MIN_WIDTH, Math.round(chars * 7.4 + 30)));
   });
 }
 

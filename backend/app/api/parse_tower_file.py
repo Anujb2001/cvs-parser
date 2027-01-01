@@ -18,6 +18,11 @@ A record starts at a row whose first cell begins with a CGI. Rows that don't
 are continuation rows of the record above. When the coordinates are not in
 their columns, they are taken from the first (latitude, longitude) pair of
 numbers found in the record's cells.
+
+Airtel's own files have another layout: the CGI is the second or third column,
+there is no provider column (the operator follows from the MCC-MNC in the
+CGI), and every row is complete. The column with the CGIs is found from the
+data below the header, see _cgi_column().
 """
 
 from __future__ import annotations
@@ -29,6 +34,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional
+
+from app.core.plmn import operator_of_cgi
 
 # Coordinates must fall inside India's bounding box. Also used to repair values
 # that lost their decimal point in the export (2859599663 -> 28.59599663).
@@ -94,6 +101,15 @@ def _is_record_start(row: List[str]) -> bool:
     return bool(CGI_RE.match(_first_cell(row)))
 
 
+def _cgi_column(data: List[List[str]], columns: Dict[str, int]) -> int:
+    """Column holding the CGIs: the first one when its cells look like CGIs
+    (DoT layout), else the one the header names."""
+    sample = [row for row in data[:2000] if any(_clean(c) for c in row)][:200]
+    if not sample or any(_is_record_start(row) for row in sample):
+        return 0
+    return columns["cgi"]
+
+
 def _to_float(text: str) -> Optional[float]:
     try:
         return float(_clean(text))
@@ -151,15 +167,20 @@ def _find_header(rows: List[List[str]]) -> tuple[int, Dict[str, int]]:
         names = [_clean(c).lower() for c in row]
         columns: Dict[str, int] = {}
         for fld, keywords in HEADER_FIELDS:
-            for i, name in enumerate(names):
-                if i in columns.values() or not name:
-                    continue
-                if fld == "status" and "date" in name:
-                    continue
-                if fld == "latitude" and "long" in name and "lat" in name:
-                    continue  # combined "Lat/Long" column: not a latitude column
-                if any(k in name for k in keywords):
+            # Best keyword first: "Circle name" is the circle, not "Zone Name"
+            for keyword in keywords:
+                for i, name in enumerate(names):
+                    if i in columns.values() or keyword not in name:
+                        continue
+                    if fld == "status" and "date" in name:
+                        continue
+                    if fld == "status_date" and "on air" in name:
+                        continue  # when the site was built, not a status change
+                    if fld == "latitude" and "long" in name and "lat" in name:
+                        continue  # combined "Lat/Long" column: not a latitude column
                     columns[fld] = i
+                    break
+                if fld in columns:
                     break
         if {"cgi", "latitude", "longitude"} <= columns.keys():
             return idx, columns
@@ -227,12 +248,24 @@ def parse_tower_file(path: str, source_file: Optional[str] = None) -> TowerParse
         if len(result.rejected_examples) < 5:
             result.rejected_examples.append(f"{reason}: {example[:120]}")
 
+    cgi_column = _cgi_column(data, columns)
+    if cgi_column:
+        # Put the CGI first, as in the DoT layout, and move the others along
+        # (in place: a state's file is large)
+        for i, row in enumerate(data):
+            if len(row) > cgi_column:
+                row.insert(0, row.pop(cgi_column))
+        columns = {
+            f: 0 if i == cgi_column else i + 1 if i < cgi_column else i for f, i in columns.items()
+        }
+
     # Group rows into records: a record starts at a row beginning with a CGI.
     records: List[List[List[str]]] = []
     for row in data:
         if not any(_clean(c) for c in row):
             continue
-        if _is_record_start(row) or not records:
+        # In the Airtel layout rows are never split: one without a CGI is rejected
+        if _is_record_start(row) or not records or cgi_column:
             records.append([row])
         else:
             records[-1].append(row)
@@ -255,7 +288,9 @@ def parse_tower_file(path: str, source_file: Optional[str] = None) -> TowerParse
 
         tower = {
             "cell_id": normalize_cgi(cgi),
-            "operator": normalize_provider(_field(row, columns, "provider")),
+            "operator": normalize_provider(_field(row, columns, "provider"))
+            if "provider" in columns
+            else operator_of_cgi(cgi) or "UNKNOWN",
             "circle": _field(row, columns, "circle")[:64],
             "town": _field(row, columns, "town"),
             "site_name": _field(row, columns, "site_name"),

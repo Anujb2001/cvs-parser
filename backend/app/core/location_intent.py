@@ -76,7 +76,7 @@ def _year(text: str) -> int:
 @dataclass
 class LocationIntent:
     mode: str                      # trail | last | night | day | companions
-    number: str                    # last 10 digits
+    number: str                    # clean form, see core/numbers.py
     other_numbers: List[str] = field(default_factory=list)
     time_from: Optional[str] = None
     time_to: Optional[str] = None

@@ -27,11 +27,11 @@ CASES = [
     ("13.214.105.6", 443, "SIGNAL_CALL"),
     ("76.223.92.165", 443, "SIGNAL_CHAT"),
     ("76.223.66.180", 443, "SIGNAL_CHAT"),  # grpc.chat.signal.org
-    ("141.101.90.1", 3478, "SIGNAL_CF_TURN"),  # turn.cloudflare.com
-    ("141.101.90.1", 80, "SIGNAL_CF_TURN"),
-    ("162.159.207.0", 3478, "SIGNAL_CF_TURN"),  # stun.cloudflare.com
-    ("2a06:98c1:3200::1", 3478, "SIGNAL_CF_TURN"),
-    ("104.30.146.230", 39229, "SIGNAL_CF_MEDIA"),
+    ("141.101.90.1", 3478, "CLOUDFLARE_TURN"),  # turn.cloudflare.com
+    ("141.101.90.1", 80, "CLOUDFLARE_TURN"),
+    ("162.159.207.0", 3478, "CLOUDFLARE_TURN"),  # stun.cloudflare.com
+    ("2a06:98c1:3200::1", 3478, "CLOUDFLARE_TURN"),
+    ("104.30.146.230", 39229, "CLOUDFLARE_MEDIA"),
     ("52.215.160.30", 3478, "ZANGI_CALL"),
     ("95.211.80.243", 57087, "ZANGI_CALL"),
     ("13.200.139.224", 3478, "SNAPCHAT_CALL"),

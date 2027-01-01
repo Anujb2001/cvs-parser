@@ -9,32 +9,24 @@ All work runs inside ClickHouse (one INSERT ... SELECT), so it scales with the
 database, not with backend memory.
 """
 
+import ipaddress
 import threading
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
-from app.core import ip_owner, result_cache
-from app.core.config import settings
+from app.core import ip_owner
 from app.core.database import get_clickhouse_client
-from app.core.voip_signatures import as_dicts, classification_sql, distinct_columns, lookup_sql
+from app.core.grid import grid_result
+from app.core.numbers import number_sql
+from app.core.records import DEST_ADDRESS, PUBLIC_ADDRESS, parse_time
+from app.core.voip_signatures import DIRECT_RULES, RELAY_RULES, as_dicts, classification_sql, distinct_columns, lookup_sql
 
 router = APIRouter()
 
 RAW = "forensic_logs.ipdr_records"
 EVENTS = "forensic_logs.ipdr_app_events"
-
-# public_ip / dest_ip hold 0.0.0.0 when the record has no IPv4 address
-# (IPv6-only session): use the IPv6 column then.
-DEST_ADDRESS = (
-    "if(dest_ip != toIPv4('0.0.0.0'), IPv4NumToString(dest_ip), "
-    "ifNull(toString(dest_ip_v6), ''))"
-)
-PUBLIC_ADDRESS = (
-    "if(public_ip != toIPv4('0.0.0.0'), IPv4NumToString(public_ip), "
-    "ifNull(toString(public_ip_v6), ''))"
-)
 
 EVENT_COLUMNS = [
     "case_id", "source_type", "operator", "msisdn", "imei", "imsi",
@@ -276,28 +268,13 @@ def get_events(
             filters.append(f"{name} = {{{name}:String}}")
             params[name] = value.strip()
 
-    cap = settings.AGENT_MAX_RESULT_ROWS
-    sql = (
-        "SELECT " + ", ".join(f"{expr} AS {name}" for name, expr in GRID_COLUMNS)
-        + f" FROM {EVENTS} WHERE " + " AND ".join(filters)
-        + f" ORDER BY event_time, msisdn LIMIT {cap + 1}"
+    return grid_result(
+        get_clickhouse_client(),
+        GRID_COLUMNS,
+        f"SELECT * FROM {EVENTS} WHERE {' AND '.join(filters)}",
+        "event_time, msisdn",
+        params,
     )
-    rows = [list(r) for r in get_clickhouse_client().query(sql, parameters=params).result_rows]
-    truncated = len(rows) > cap
-    rows = rows[:cap]
-
-    columns = [name for name, _ in GRID_COLUMNS]
-    page = settings.AGENT_PAGE_SIZE
-    return {
-        "status": "SUCCESS",
-        "kind": "SQL",
-        "generated_sql": "",
-        "columns": columns,
-        "rows": rows[:page],
-        "query_id": result_cache.store(columns, rows) if len(rows) > page else None,
-        "total_rows": len(rows),
-        "truncated": truncated,
-    }
 
 
 @router.get("/destinations")
@@ -371,3 +348,196 @@ def get_ip_owner_status():
 def get_signatures():
     """The rules used to recognise apps, in the order they are tried."""
     return {"signatures": as_dicts()}
+
+
+# ---- IP address -> phone number --------------------------------------------
+
+def _address_kind(ip) -> tuple:
+    """(kind, explanation) of an address, as an officer needs to know it."""
+    if ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"):
+        return "SHARED", "Operator-internal shared address (CGNAT): not visible on the internet"
+    if ip.is_private or ip.is_loopback or ip.is_link_local:
+        return "PRIVATE", "Private address: only valid inside one operator's or home network"
+    if ip.version == 6:
+        return "PUBLIC_V6", "Public IPv6 address: normally one phone"
+    return "PUBLIC_V4", "Public IPv4 address: shared by many phones, told apart by the port"
+
+
+@router.get("/resolve")
+def resolve_ip(
+    case_id: str,
+    ip: str,
+    time: str,
+    port: Optional[int] = Query(None, ge=1, le=65535),
+    tolerance_seconds: int = Query(60, ge=0, le=3600),
+):
+    """Which number of the case held an IP address (and port) at a time.
+
+    certain is true only when the address identifies one phone: a public IPv6
+    address, or a public IPv4 address with its port, held by one number."""
+    try:
+        address = ipaddress.ip_address(ip.strip())
+    except ValueError:
+        raise HTTPException(400, f"'{ip}' is not an IPv4 or IPv6 address.")
+    at = parse_time(time, "time")
+    if not at:
+        raise HTTPException(400, "Enter the date and time of the connection.")
+    kind, explanation = _address_kind(address)
+    client = get_clickhouse_client()
+    params = {"case_id": case_id.strip(), "ip": str(address), "port": port or 0, "at": at, "tol": tolerance_seconds}
+
+    def search(ipdr: str, gprs: str) -> list:
+        """Numbers with a session holding the address at the time."""
+        port_ok = lambda col: f"({{port:UInt16}} = 0 OR {col} = {{port:UInt16}})"  # noqa: E731
+        in_time = (
+            "{at:DateTime} BETWEEN session_start - {tol:UInt32} AND "
+            "greatest(session_end, session_start) + {tol:UInt32}"
+        )
+        check_port = address.version == 4 and kind == "PUBLIC_V4"
+        return list(client.query(
+            f"""
+            SELECT {number_sql('msisdn')} AS number, count() AS records,
+                   arrayFilter(x -> x != '', groupUniqArray(10)(imei)) AS imeis,
+                   groupUniqArray(toString(operator)) AS operators,
+                   arraySort(groupUniqArray(port)) AS ports,
+                   toString(min(session_start)) AS session_from, toString(max(session_end)) AS session_to,
+                   min(abs(dateDiff('second', seen, {{at:DateTime}}))) AS seconds_away,
+                   groupUniqArray(5)(cell) AS cells, groupUniqArray(5)(file_id) AS files
+            FROM (
+                SELECT msisdn, imei, operator, public_port AS port, session_start, session_end,
+                       event_time AS seen, cell_id AS cell, file_id
+                FROM {RAW}
+                WHERE case_id = {{case_id:String}} AND ({ipdr}) AND (
+                    {in_time} OR abs(dateDiff('second', event_time, {{at:DateTime}})) <= {{tol:UInt32}})
+                    AND {port_ok('public_port') if check_port else '1'}
+                UNION ALL
+                SELECT msisdn, imei, operator, translated_port, session_start, session_end,
+                       session_start, cgi, file_id
+                FROM forensic_logs.gprs_records
+                WHERE case_id = {{case_id:String}} AND ({gprs}) AND {in_time}
+                    AND {port_ok('translated_port') if check_port else '1'}
+            )
+            WHERE number != '' GROUP BY number ORDER BY seconds_away, records DESC LIMIT 200
+            """,
+            parameters=params,
+        ).named_results())
+
+    note = None
+    if kind == "PUBLIC_V4":
+        matches = search("public_ip = toIPv4({ip:String})", "translated_ip = toIPv4({ip:String})")
+        if port is None:
+            note = "Without the port these are only candidates: many phones share this address."
+    elif address.version == 6:
+        matches = search("public_ip_v6 = toIPv6({ip:String})", "ipv6 = toIPv6({ip:String})")
+        if not matches and kind == "PUBLIC_V6":
+            # A phone changes the second half of its IPv6 address, not the first
+            params["low"] = str(ipaddress.ip_network(f"{address}/64", strict=False)[0])
+            params["high"] = str(ipaddress.ip_network(f"{address}/64", strict=False)[-1])
+            between = "BETWEEN toIPv6({low:String}) AND toIPv6({high:String})"
+            matches = search(f"public_ip_v6 {between}", f"ipv6 {between}")
+            kind = "PUBLIC_V6_PREFIX"
+            if matches:
+                note = "The exact address is not in the case; these numbers used the same /64 block: candidates."
+    else:
+        matches = search(
+            "private_ip = {ip:String} OR pdp_ipv4 = {ip:String}", "ipv4 = toIPv4({ip:String})"
+        )
+        note = "Operators reuse private addresses for many phones: candidates only."
+    identifies = kind == "PUBLIC_V6" or (kind == "PUBLIC_V4" and port is not None)
+    certain = identifies and len(matches) == 1
+    if identifies and len(matches) > 1:
+        note = "More than one number fits: candidates. Try a smaller time tolerance."
+    return {
+        "ip": str(address), "port": port, "time": at, "kind": kind, "explanation": explanation,
+        "certain": certain, "note": note, "matches": matches, "owner": ip_owner.lookup(str(address)),
+    }
+
+
+# ---- The other party of a direct call ---------------------------------------
+
+@router.get("/counterparts")
+def get_counterparts(case_id: str, tolerance_seconds: int = Query(60, ge=0, le=3600)):
+    """Direct (phone to phone) connections: who was at the other end.
+
+    matched: the other address belongs to a number of this case at that time.
+    requests: the rest, as IP + port + time to ask the owning operator for."""
+    client = get_clickhouse_client()
+    rules = ", ".join(f"'{r}'" for r in DIRECT_RULES)
+    params = {"case_id": case_id.strip(), "tol": tolerance_seconds}
+    direct = f"""
+        SELECT record_hash, {number_sql('msisdn')} AS number, app, event_time, dest_ip, dest_port
+        FROM {EVENTS} WHERE case_id = {{case_id:String}} AND rule_id IN ({rules})
+    """
+    # IPv4 needs the port too: many phones share the address
+    pairs = f"""
+        SELECT d.record_hash AS record_hash, d.number AS number, d.app AS app, d.event_time AS event_time,
+               d.dest_ip AS dest_ip, d.dest_port AS dest_port, o.number AS other
+        FROM ({direct}) AS d
+        INNER JOIN (
+            SELECT {PUBLIC_ADDRESS} AS address, public_port, {number_sql('msisdn')} AS number,
+                   session_start, session_end
+            FROM {RAW}
+            WHERE case_id = {{case_id:String}} AND address IN (SELECT dest_ip FROM ({direct}))
+        ) AS o ON o.address = d.dest_ip
+        WHERE o.number != d.number AND o.number != ''
+          AND (position(d.dest_ip, ':') > 0 OR o.public_port = d.dest_port)
+          AND d.event_time BETWEEN o.session_start - {{tol:UInt32}} AND o.session_end + {{tol:UInt32}}
+    """
+    matched = client.query(
+        f"""
+        SELECT number, other, groupUniqArray(app) AS apps, uniqExact(record_hash) AS connections,
+               toString(min(event_time)) AS first_seen, toString(max(event_time)) AS last_seen,
+               groupUniqArray(5)(concat(dest_ip, ' port ', toString(dest_port))) AS addresses
+        FROM ({pairs}) GROUP BY number, other ORDER BY connections DESC LIMIT 1000
+        """,
+        parameters=params,
+    ).named_results()
+    requests = list(client.query(
+        f"""
+        SELECT dest_ip AS ip, dest_port AS port, {ip_owner.owner_sql('dest_ip', 'owner')} AS owner,
+               toString(min(event_time)) AS time_from, toString(max(event_time)) AS time_to,
+               count() AS connections, arraySort(groupUniqArray(20)(number)) AS numbers,
+               groupUniqArray(app) AS apps
+        FROM ({direct})
+        WHERE record_hash NOT IN (SELECT record_hash FROM ({pairs}))
+        GROUP BY ip, port ORDER BY owner, time_from LIMIT 5001
+        """,
+        parameters=params,
+    ).named_results())
+    return {
+        "matched": list(matched), "requests": requests[:5000], "requests_truncated": len(requests) > 5000,
+    }
+
+
+@router.get("/relay-evidence")
+def get_relay_evidence(case_id: str):
+    """Numbers that used a relay several apps share, with the apps the same
+    number contacted within 10 minutes: a hint at which app it was."""
+    rules = ", ".join(f"'{r}'" for r in RELAY_RULES)
+    client = get_clickhouse_client()
+    params = {"case_id": case_id.strip()}
+    relays = f"SELECT * FROM {EVENTS} WHERE case_id = {{case_id:String}} AND rule_id IN ({rules})"
+    numbers = list(client.query(
+        f"""SELECT msisdn, count() AS connections, toString(min(event_time)) AS first_seen,
+                   toString(max(event_time)) AS last_seen, groupUniqArray(5)(dest_ip) AS addresses
+            FROM ({relays}) GROUP BY msisdn ORDER BY connections DESC LIMIT 1000""",
+        parameters=params,
+    ).named_results())
+    nearby = client.query(
+        f"""SELECT r.msisdn AS msisdn, o.app AS app, uniqExact(r.record_hash) AS connections
+            FROM (SELECT msisdn, event_time, record_hash FROM ({relays})) AS r
+            INNER JOIN (
+                SELECT msisdn, event_time, app FROM {EVENTS}
+                WHERE case_id = {{case_id:String}} AND rule_id NOT IN ({rules}) AND confidence != 'LOW'
+                  AND NOT startsWith(app, 'Unknown')
+            ) AS o ON o.msisdn = r.msisdn
+            WHERE abs(dateDiff('second', r.event_time, o.event_time)) <= 600
+            GROUP BY msisdn, app ORDER BY connections DESC""",
+        parameters=params,
+    ).result_rows
+    by_number: dict = {}
+    for msisdn, app, connections in nearby:
+        by_number.setdefault(msisdn, []).append({"app": app, "connections": connections})
+    for row in numbers:
+        row["nearby_apps"] = by_number.get(row["msisdn"], [])
+    return {"numbers": numbers}

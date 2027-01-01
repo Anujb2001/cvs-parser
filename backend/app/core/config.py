@@ -43,4 +43,12 @@ class Settings(BaseSettings):
     # Offline IP owner database (IPtoASN), mounted from ip_data/: see ip_data/README.md
     IP_OWNER_FILE: str = "/app/ip_data/ip2asn-combined.tsv.gz"
 
+    # Uploaded files wait here until the import worker has read them; they are
+    # deleted after the import. Shared by the backend and the worker.
+    IMPORT_DIR: str = "/data/imports"
+    # Rows parsed and sent to ClickHouse at a time: bounds the worker's memory.
+    IMPORT_BATCH_ROWS: int = 200000
+    # Files of failed or unconfirmed imports are kept this long for a retry.
+    IMPORT_KEEP_DAYS: int = 3
+
 settings = Settings()

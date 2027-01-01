@@ -81,7 +81,8 @@ SIGNAL_SERVICE = (
 
 # Cloudflare's call relay service (turn.cloudflare.com / stun.cloudflare.com).
 # Signal calls were seen on it in the officer's test calls (Dec 2026), but
-# Cloudflare sells the same service to other apps: "Signal (likely)".
+# Cloudflare sells the same service to other apps, so the address alone does
+# not name the app. GET /ipdr/relay-evidence lists what the number used nearby.
 CLOUDFLARE_TURN = (
     "141.101.90.0/24", "162.159.207.0/24",
     "2a06:98c1:3200::/48", "2606:4700:49::/48",
@@ -172,15 +173,16 @@ SIGNATURES: List[Signature] = [
         evidence="Known Signal TURN relay address (any port: TURN also runs over 443)",
     ),
     Signature(
-        "SIGNAL_CF_TURN", "Signal (likely, Cloudflare relay)", "CALL", "MEDIUM",
+        "CLOUDFLARE_TURN", "Cloudflare relay (app not certain)", "CALL", "MEDIUM",
         networks=CLOUDFLARE_TURN, ports=STUN_TURN + ((80, 80),),
         evidence="Cloudflare call relay (turn/stun.cloudflare.com) on 3478/5349/80. "
-        "Signal calls seen on it in test calls; other apps can use it too",
+        "Signal calls were seen on it in test calls, but other apps use it too",
     ),
     Signature(
-        "SIGNAL_CF_MEDIA", "Signal (likely, Cloudflare relay)", "CALL", "MEDIUM",
+        "CLOUDFLARE_MEDIA", "Cloudflare relay (app not certain)", "CALL", "MEDIUM",
         networks=CLOUDFLARE_RELAY_MEDIA, ports=STUN_TURN + HIGH_PORTS,
-        evidence="Cloudflare relay address on a call-assigned high port (Signal test calls)",
+        evidence="Cloudflare relay address on a call-assigned high port. "
+        "Seen in Signal test calls, but other apps use it too",
     ),
     Signature(
         "ZANGI_CALL", "Zangi", "CALL", "MEDIUM",
@@ -241,10 +243,18 @@ SIGNATURES: List[Signature] = [
 ]
 
 
+# Rules for direct connections: the destination is the other party's phone
+DIRECT_RULES = ("P2P_CALL", "FACETIME_P2P")
+# Rules for relays that several apps share
+RELAY_RULES = ("CLOUDFLARE_TURN", "CLOUDFLARE_MEDIA")
+
+
 def _validate() -> None:
     ids = [s.id for s in SIGNATURES]
     if len(ids) != len(set(ids)):
         raise ValueError("duplicate signature id")
+    if not set(DIRECT_RULES + RELAY_RULES) <= set(ids):
+        raise ValueError("DIRECT_RULES / RELAY_RULES name an unknown signature")
     for s in SIGNATURES:
         if s.category not in ("CALL", "MESSAGING"):
             raise ValueError(f"{s.id}: bad category {s.category}")

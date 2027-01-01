@@ -1,29 +1,53 @@
 export type OperatorType = 'AIRTEL' | 'JIO' | 'VI';
 export type FileCategory = 'CDR' | 'IPDR' | 'GPRS';
 // MOBILE: data for one suspect number. DUMP: tower dump (all numbers on a cell ID).
-export type SourceType = 'MOBILE' | 'DUMP';
+// APPDUMP: app dump (all numbers that contacted one destination IP).
+export type SourceType = 'MOBILE' | 'DUMP' | 'APPDUMP';
 
-export interface UploadFileResult {
-  filename: string;
-  status: 'SUCCESS' | 'FAILED';
-  rows_in_file?: number;
-  /** New records inserted. */
-  rows_ingested?: number;
-  /** Records already stored for the same case: not inserted again. */
-  duplicates_ignored?: number;
-  located?: LocationCounts;
-  error?: string;
-}
+// ---- File imports (run in the background by the import worker) ----
 
-export interface UploadResponse {
-  status: 'SUCCESS' | 'PARTIAL';
-  case_id: string;
+export type ImportState = 'NEEDS_CONFIRM' | 'WAITING' | 'READING' | 'SAVING' | 'DONE' | 'FAILED' | 'CANCELLED';
+
+export interface ImportChoice {
+  operator: string;
   file_type: FileCategory;
   source_type: SourceType;
-  filename: string;
+}
+
+export interface ImportResult {
+  rows_in_file: number;
+  /** New records stored. */
   rows_ingested: number;
+  /** Already stored for the same case. */
   duplicates_ignored: number;
-  files: UploadFileResult[];
+  /** Identical rows within the file: one copy is kept. */
+  repeats_in_file: number;
+  located: LocationCounts;
+  warnings: string[];
+}
+
+export interface ImportJob extends ImportChoice {
+  job_id: string;
+  case_id: string;
+  filename: string;
+  size_bytes: number;
+  state: ImportState;
+  /** NEEDS_CONFIRM: what the file looks like, where that differs from the choice. */
+  detected: Partial<ImportChoice> | null;
+  rows_read: number;
+  percent: number;
+  result: ImportResult | null;
+  error: string | null;
+  /** The uploaded file is still on the server, so a failed import can be tried again. */
+  has_file: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** IPDR records stored by an older version, which block new IPDR uploads. */
+export interface LegacyRecords {
+  records: number;
+  files: { filename: string; records: number; expires: string }[];
 }
 
 export interface AgentQueryResult {
@@ -347,4 +371,241 @@ export interface DestinationOwners {
   database: IpOwnerStatus;
   /** Most records first. */
   owners: DestinationOwner[];
+}
+
+// ---- Searches: area, numbers and IMEIs, IP addresses ----
+
+/** Filters shared by the searches. Empty lists mean no filter. */
+export interface SearchFilter {
+  time_from: string;
+  time_to: string;
+  record_types: FileCategory[];
+  source_types: SourceType[];
+  operators: string[];
+  apps: string[];
+  category: AppCategory | null;
+  dest_ports: number[];
+  hide_service_numbers: boolean;
+}
+
+export interface AnalysisState {
+  ipdr_records: number;
+  analysed: boolean;
+  stale: boolean;
+}
+
+export interface FilterOptions {
+  operators: string[];
+  apps: string[];
+  analysis: AnalysisState;
+}
+
+export interface AreaCentre {
+  lat: number;
+  lon: number;
+  label: string;
+}
+
+export interface AreaQuery extends SearchFilter {
+  case_id: string;
+  lat: number;
+  lon: number;
+  radius_m: number;
+  buffer_m: number;
+}
+
+export type AreaRing = 'INSIDE' | 'BUFFER';
+
+export interface AreaTower {
+  cell: string;
+  operator: string;
+  circle: string | null;
+  town: string | null;
+  site_name: string | null;
+  address: string | null;
+  lat: number;
+  lon: number;
+  azimuth: number | null;
+  status: string | null;
+  out_of_service: boolean;
+  distance: number;
+  ring: AreaRing;
+  in_master: boolean;
+  records: number;
+  numbers: number;
+}
+
+export interface AppConnection {
+  time: string;
+  public_ip: string;
+  public_port: number;
+  dest_ip: string;
+  dest_port: number;
+}
+
+export interface AreaNumber {
+  phone: string;
+  records: number;
+  cells: number;
+  first_seen: string;
+  last_seen: string;
+  nearest_m: number;
+  ring: AreaRing;
+  imeis: string[];
+  operators: string[];
+  sources: SourceType[];
+  record_types: FileCategory[];
+  apps: {
+    app: string;
+    category: AppCategory;
+    records: number;
+    first_seen: string;
+    last_seen: string;
+    confidence: Confidence;
+    /** The latest 5 with a public address. */
+    connections: AppConnection[];
+  }[];
+}
+
+export interface AreaNumbers {
+  numbers: AreaNumber[];
+  total_numbers: number;
+  unlocated_records: number;
+  unlocated_numbers: number;
+  hidden_service_numbers: number;
+  analysis: AnalysisState;
+}
+
+export interface SharedGroup {
+  value: string;
+  members: number;
+  records: number;
+  first_seen: string;
+  last_seen: string;
+  list: {
+    value: string;
+    records: number;
+    first_seen: string;
+    last_seen: string;
+    operators: string[];
+    record_types: string[];
+    source_types: string[];
+  }[];
+}
+
+interface Counted {
+  records: number;
+  first_seen: string;
+  last_seen: string;
+}
+
+/** Counts of one of the numbers or IMEIs asked for. */
+type OfTarget = Counted & { target: string };
+
+export interface IdentityProfile {
+  targets: { kind: 'NUMBER' | 'IMEI'; value: string }[];
+  by_type: (OfTarget & { record_type: FileCategory; source_type: SourceType })[];
+  linked: (OfTarget & { value: string })[];
+  cells: (OfTarget & { cell: string; lat: number | null; lon: number | null })[];
+  apps: (OfTarget & { app: string; category: AppCategory })[];
+  /** The records of all of them together. */
+  events: AgentQueryResult;
+}
+
+// ---- Cases ----
+
+export interface CaseInfo {
+  case_id: string;
+  title: string | null;
+  records: Partial<Record<FileCategory, number>>;
+  last_used: string | null;
+}
+
+/** A number whose own records were requested ("Suspect Mobile" files). */
+export interface Suspect {
+  number: string;
+  records: Partial<Record<FileCategory, number>>;
+  first_seen: string;
+  last_seen: string;
+}
+
+export interface CommonPlaces {
+  numbers: string[];
+  window_minutes: number;
+  meetings: {
+    number_a: string;
+    number_b: string;
+    cell: string;
+    day: string;
+    times: number;
+    first_time: string;
+    last_time: string;
+    closest_seconds: number;
+    address: string | null;
+  }[];
+  places: (Counted & { cell: string; shared_by: number; numbers: string[]; address: string | null })[];
+}
+
+export interface TowerMatrix {
+  min_towers: number;
+  towers_searched: number;
+  matched_count: number;
+  data: (Counted & { msisdn: string; towers_matched: number; towers: string[] })[];
+}
+
+export interface IpResolution {
+  ip: string;
+  port: number | null;
+  time: string;
+  kind: string;
+  explanation: string;
+  /** The address identifies exactly one number. */
+  certain: boolean;
+  note: string | null;
+  matches: {
+    number: string;
+    records: number;
+    imeis: string[];
+    operators: string[];
+    ports: number[];
+    session_from: string;
+    session_to: string;
+    seconds_away: number;
+    cells: string[];
+    files: string[];
+  }[];
+}
+
+export interface Counterparts {
+  matched: {
+    number: string;
+    other: string;
+    apps: string[];
+    connections: number;
+    first_seen: string;
+    last_seen: string;
+    addresses: string[];
+  }[];
+  requests: {
+    ip: string;
+    port: number;
+    owner: string;
+    time_from: string;
+    time_to: string;
+    connections: number;
+    numbers: string[];
+    apps: string[];
+  }[];
+  requests_truncated: boolean;
+}
+
+export interface RelayEvidence {
+  numbers: {
+    msisdn: string;
+    connections: number;
+    first_seen: string;
+    last_seen: string;
+    addresses: string[];
+    nearby_apps: { app: string; connections: number }[];
+  }[];
 }

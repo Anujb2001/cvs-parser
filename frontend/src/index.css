@@ -6,3 +6,7 @@ body {
   color: #f8fafc;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 }
+/* Map on which a click chooses a place */
+.leaflet-container.pick-place {
+  cursor: crosshair;
+}

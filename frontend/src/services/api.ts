@@ -1,9 +1,5 @@
 import {
-  UploadResponse,
   AgentQueryResult,
-  FileCategory,
-  OperatorType,
-  SourceType,
   TowerImportResponse,
   TowerSummary,
   TowerRecord,
@@ -15,35 +11,105 @@ import {
   VoipSignature,
   DestinationOwners,
   IpOwner,
+  ImportChoice,
+  ImportJob,
+  LegacyRecords,
+  FilterOptions,
+  AreaCentre,
+  AreaQuery,
+  AreaTower,
+  AreaNumbers,
+  SharedGroup,
+  IdentityProfile,
+  CommonPlaces,
+  TowerMatrix,
+  IpResolution,
+  Counterparts,
+  RelayEvidence,
+  CaseInfo,
+  Suspect,
 } from '../types/forensic';
 
 const API_BASE_URL = 'http://localhost:8001/api/v1';
 
-export async function uploadTelecomFile(
-  caseId: string,
-  fileType: FileCategory,
-  operator: OperatorType,
-  sourceType: SourceType,
-  files: File[]
-): Promise<UploadResponse> {
-  const formData = new FormData();
-  formData.append('case_id', caseId);
-  formData.append('file_type', fileType);
-  formData.append('operator', operator);
-  formData.append('source_type', sourceType);
-  files.forEach((f) => formData.append('files', f));
-
-  const response = await fetch(`${API_BASE_URL}/ingest/upload`, {
-    method: 'POST',
-    body: formData,
-  });
-
-  if (!response.ok) {
-    const errorData = await response.json();
-    throw new Error(errorData.detail || 'Upload failed');
-  }
-
+async function getJson<T>(path: string, params: URLSearchParams, fallback: string): Promise<T> {
+  const response = await fetch(`${API_BASE_URL}${path}?${params}`);
+  if (!response.ok) throw await errorFrom(response, fallback);
   return response.json();
+}
+
+async function postJson<T>(path: string, body: unknown, fallback: string): Promise<T> {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw await errorFrom(response, fallback);
+  return response.json();
+}
+
+// ---- Cases ----
+
+export const getCases = async () =>
+  (await getJson<{ cases: CaseInfo[] }>('/cases', new URLSearchParams(), 'Could not load the cases')).cases;
+export const addCase = (caseId: string, title: string) =>
+  postJson<CaseInfo>('/cases', { case_id: caseId, title }, 'Could not add the case');
+export const getSuspects = async (caseId: string) =>
+  (await getJson<{ suspects: Suspect[] }>('/cases/suspects', new URLSearchParams({ case_id: caseId }), 'Could not load the suspect numbers')).suspects;
+
+// ---- File imports ----
+
+/**
+ * Send one file and queue its import. XMLHttpRequest, because fetch does not
+ * report upload progress. The file is streamed from disk, also at 2 GB.
+ */
+export function uploadImportFile(
+  caseId: string,
+  choice: ImportChoice,
+  file: File,
+  onProgress: (fraction: number) => void
+): Promise<ImportJob> {
+  const params = new URLSearchParams({ case_id: caseId, filename: file.name, ...choice });
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${API_BASE_URL}/ingest/jobs?${params}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    xhr.onerror = () => reject(new Error('The upload was interrupted. Is the server running?'));
+    xhr.onload = () => {
+      let data: any = null;
+      try {
+        data = JSON.parse(xhr.responseText);
+      } catch {
+        // not JSON: handled below
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && data) resolve(data);
+      else reject(new Error(typeof data?.detail === 'string' ? data.detail : `Upload failed (HTTP ${xhr.status})`));
+    };
+    xhr.send(file);
+  });
+}
+
+export async function getImportJobs(caseId: string): Promise<ImportJob[]> {
+  const params = new URLSearchParams({ case_id: caseId });
+  return (await getJson<{ jobs: ImportJob[] }>('/ingest/jobs', params, 'Could not load the imports')).jobs;
+}
+
+export const confirmImport = (jobId: string, choice: ImportChoice) =>
+  postJson<ImportJob>(`/ingest/jobs/${jobId}/confirm`, choice, 'Could not start the import');
+export const retryImport = (jobId: string) =>
+  postJson<ImportJob>(`/ingest/jobs/${jobId}/retry`, {}, 'Could not try again');
+export const cancelImport = (jobId: string) =>
+  postJson<ImportJob>(`/ingest/jobs/${jobId}/cancel`, {}, 'Could not cancel');
+
+export const getLegacyRecords = (caseId: string) =>
+  getJson<LegacyRecords>('/ingest/legacy', new URLSearchParams({ case_id: caseId }), 'Could not check the case');
+
+/** expected: the number of records shown to the officer; the server refuses when it changed. */
+export async function deleteLegacyRecords(caseId: string, expected: number): Promise<void> {
+  const params = new URLSearchParams({ case_id: caseId, expected_records: String(expected) });
+  const response = await fetch(`${API_BASE_URL}/ingest/legacy?${params}`, { method: 'DELETE' });
+  if (!response.ok) throw await errorFrom(response, 'Could not delete the old records');
 }
 
 export async function queryLocalAgent(
@@ -75,7 +141,9 @@ export async function getResultPage(queryId: string, offset: number, limit: numb
 async function errorFrom(response: Response, fallback: string): Promise<Error> {
   try {
     const data = await response.json();
-    return new Error(data.detail || fallback);
+    // Validation errors come as a list of {msg}
+    const detail = Array.isArray(data.detail) ? data.detail.map((d: any) => d.msg).join('; ') : data.detail;
+    return new Error(detail || fallback);
   } catch {
     return new Error(`${fallback} (HTTP ${response.status})`);
   }
@@ -191,3 +259,55 @@ export async function lookupIpOwner(ip: string): Promise<IpOwner> {
   if (!response.ok) throw await errorFrom(response, 'IP lookup failed');
   return response.json();
 }
+
+// ---- Area search ----
+
+export const getFilterOptions = (caseId: string) =>
+  getJson<FilterOptions>('/area/filter-options', new URLSearchParams({ case_id: caseId }), 'Could not load the filters');
+export const findAreaCentre = (body: { case_id: string; cell_id?: string; number?: string; at?: string }) =>
+  postJson<AreaCentre>('/area/centre', body, 'Could not find the place');
+export const searchAreaTowers = (query: AreaQuery) =>
+  postJson<{ towers: AreaTower[]; truncated: boolean }>('/area/towers', query, 'Tower search failed');
+export const searchAreaNumbers = (query: AreaQuery) =>
+  postJson<AreaNumbers>('/area/numbers', query, 'Area search failed');
+export const getAreaEvents = (query: AreaQuery, number?: string) =>
+  postJson<AgentQueryResult>('/area/events', { ...query, number }, 'Could not load the records');
+
+// ---- Numbers and IMEIs ----
+
+export const getSharedGroups = (caseId: string, by: 'imeis' | 'numbers') =>
+  getJson<{ groups: SharedGroup[]; truncated: boolean }>(
+    `/identity/shared-${by}`,
+    new URLSearchParams({ case_id: caseId }),
+    'Search failed'
+  );
+export const getIdentityProfile = (caseId: string, values: string[]) =>
+  getJson<IdentityProfile>(
+    '/identity/profile',
+    new URLSearchParams([['case_id', caseId], ...values.map((v) => ['value', v])]),
+    'Search failed'
+  );
+export const getCommonPlaces = (caseId: string, numbers: string[], windowMinutes: number) =>
+  postJson<CommonPlaces>(
+    '/locations/common',
+    { case_id: caseId, numbers, window_minutes: windowMinutes },
+    'Search failed'
+  );
+export const getTowerMatrix = (caseId: string, cells: string[], from: string, to: string, minTowers: number) =>
+  postJson<TowerMatrix>(
+    '/analytics/matrix',
+    { case_id: caseId, cell_ids: cells, time_start: from, time_end: to, min_towers: minTowers },
+    'Search failed'
+  );
+
+// ---- IP addresses ----
+
+export function resolveIp(caseId: string, ip: string, port: string, time: string): Promise<IpResolution> {
+  const params = new URLSearchParams({ case_id: caseId, ip: ip.trim(), time });
+  if (port.trim()) params.set('port', port.trim());
+  return getJson('/ipdr/resolve', params, 'IP search failed');
+}
+export const getCounterparts = (caseId: string) =>
+  getJson<Counterparts>('/ipdr/counterparts', new URLSearchParams({ case_id: caseId }), 'Could not load the other parties');
+export const getRelayEvidence = (caseId: string) =>
+  getJson<RelayEvidence>('/ipdr/relay-evidence', new URLSearchParams({ case_id: caseId }), 'Could not load the relay list');

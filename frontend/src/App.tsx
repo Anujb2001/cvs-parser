@@ -1,16 +1,38 @@
-import React, { useState } from 'react';
-import { Shield, Database, Search, Terminal, Cpu, MapPin, Network, Table, RadioTower, PhoneCall } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Shield, Database, Search, Terminal, Cpu, MapPin, Network, Table, RadioTower, PhoneCall, Radar, Users } from 'lucide-react';
 import { FileUploadModal } from './components/FileUploadModal';
 import { TowerImportModal } from './components/TowerImportModal';
 import { LocationPanel } from './components/LocationPanel';
 import { DataGrid } from './components/DataGrid';
 import { IpdrAnalysisPanel } from './components/IpdrAnalysisPanel';
-import { queryLocalAgent } from './services/api';
-import { AgentQueryResult } from './types/forensic';
+import { AreaSearchPanel } from './components/AreaSearchPanel';
+import { IdentityPanel } from './components/IdentityPanel';
+import { CaseSelector } from './components/CaseSelector';
+import { getCases, queryLocalAgent } from './services/api';
+import { AgentQueryResult, CaseInfo } from './types/forensic';
+import { messageOf } from './utils/format';
+
+type Tab = 'GRID' | 'AREA' | 'IDENTITY' | 'IPDR' | 'MAP' | 'GRAPH';
+
+const TABS: { id: Tab; label: string; Icon: React.ElementType }[] = [
+  { id: 'GRID', label: 'Data Grid', Icon: Table },
+  { id: 'AREA', label: 'Area Search', Icon: Radar },
+  { id: 'IDENTITY', label: 'Numbers & IMEI', Icon: Users },
+  { id: 'IPDR', label: 'IPDR Apps', Icon: PhoneCall },
+  { id: 'MAP', label: 'Cell Tower Map', Icon: MapPin },
+  { id: 'GRAPH', label: 'Link Network Graph', Icon: Network },
+];
+
+/** The case last worked on, on this computer. */
+const LAST_CASE = 'active-case';
 
 export const App: React.FC = () => {
-  const [caseId, setCaseId] = useState<string>('CR-DELHI-2026-0089');
-  const [activeTab, setActiveTab] = useState<'GRID' | 'GRAPH' | 'MAP' | 'IPDR'>('GRID');
+  const [caseId, setCaseId] = useState<string>(() => localStorage.getItem(LAST_CASE) ?? '');
+  const [cases, setCases] = useState<CaseInfo[]>([]);
+  const [casesError, setCasesError] = useState<string | null>(null);
+  const caseRef = useRef(caseId);
+  caseRef.current = caseId;
+  const [activeTab, setActiveTab] = useState<Tab>('GRID');
   const [showUploadModal, setShowUploadModal] = useState<boolean>(false);
   const [showTowerModal, setShowTowerModal] = useState<boolean>(false);
   const [prompt, setPrompt] = useState<string>('');
@@ -19,13 +41,50 @@ export const App: React.FC = () => {
   // Bumped after each upload, so the IPDR analysis notices new records
   const [uploadCount, setUploadCount] = useState<number>(0);
 
+  // Bumped after each app analysis, so the area search offers the apps found
+  const [analysisCount, setAnalysisCount] = useState<number>(0);
+  const handleImported = useCallback(() => setUploadCount((c) => c + 1), []);
+
+  // A number clicked in a search result opens everything known about it
+  const [openNumber, setOpenNumber] = useState<{ value: string; nonce: number } | null>(null);
+  const showNumber = (value: string) => {
+    setOpenNumber((prev) => ({ value, nonce: (prev?.nonce ?? 0) + 1 }));
+    setActiveTab('IDENTITY');
+  };
+
+  // Another case: an answer about the previous one must not stay on screen
+  const switchCase = useCallback((id: string) => {
+    if (id === caseRef.current) return;
+    localStorage.setItem(LAST_CASE, id);
+    setCaseId(id);
+    setQueryResults(null);
+    setOpenNumber(null);
+  }, []);
+
+  const loadCases = useCallback(async () => {
+    try {
+      const list = await getCases();
+      setCases(list);
+      setCasesError(null);
+      // First visit, or the remembered case is not on this system
+      if (list.length && !list.some((c) => c.case_id === caseRef.current)) switchCase(list[0].case_id);
+    } catch (err) {
+      setCasesError(messageOf(err));
+    }
+  }, [switchCase]);
+
+  useEffect(() => {
+    loadCases();
+  }, [loadCases, uploadCount]);
+
   const handleAgentSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!prompt.trim()) return;
+    if (!prompt.trim() || !caseId) return;
 
     setAgentLoading(true);
     try {
       const res = await queryLocalAgent(caseId, prompt);
+      if (caseRef.current !== caseId) return;
       setQueryResults(res);
       // "Where was 98xxxxxxxx ...", "night stay of ..." etc. are answered on the map
       if (res.kind === 'LOCATION') setActiveTab('MAP');
@@ -52,15 +111,7 @@ export const App: React.FC = () => {
 
         {/* Active Case Selector & Ingestion Trigger */}
         <div className="flex items-center space-x-4">
-          <div className="flex items-center space-x-2 bg-slate-950 border border-slate-800 px-3 py-1.5 rounded-lg">
-            <span className="text-xs text-slate-400 uppercase font-semibold">Active Case:</span>
-            <input
-              type="text"
-              value={caseId}
-              onChange={(e) => setCaseId(e.target.value)}
-              className="bg-transparent text-sm font-bold text-blue-400 focus:outline-none w-44"
-            />
-          </div>
+          <CaseSelector caseId={caseId} cases={cases} error={casesError} onSelect={switchCase} onRefresh={loadCases} />
 
           {/* Cell-tower master is shared by all cases, so it sits apart from the case selector */}
           <button
@@ -83,25 +134,27 @@ export const App: React.FC = () => {
 
       {/* Main Layout Content */}
       <main className="flex-1 p-6 space-y-6 max-w-7xl w-full mx-auto">
-        {/* File Ingestion Modal Overlay */}
-        {showUploadModal && (
-          <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-            <div className="relative">
-              <button
-                onClick={() => setShowUploadModal(false)}
-                className="absolute -top-3 -right-3 bg-slate-800 hover:bg-slate-700 text-slate-400 p-1.5 rounded-full border border-slate-700"
-              >
-                ✕
-              </button>
-              {/* Stays open after an upload so the per-file results can be read; close with ✕ */}
-              <FileUploadModal currentCaseId={caseId} onUploadSuccess={() => setUploadCount((c) => c + 1)} />
-            </div>
+        {/* Upload window. Kept mounted when closed: files go on being sent and imports are followed */}
+        <div
+          className={`fixed inset-0 bg-black/80 backdrop-blur-sm items-center justify-center p-4 z-[1100] ${
+            showUploadModal ? 'flex' : 'hidden'
+          }`}
+        >
+          <div className="relative">
+            <button
+              onClick={() => setShowUploadModal(false)}
+              aria-label="Close upload window"
+              className="absolute -top-3 -right-3 z-10 bg-slate-800 hover:bg-slate-700 text-slate-400 p-1.5 rounded-full border border-slate-700"
+            >
+              ✕
+            </button>
+            <FileUploadModal currentCaseId={caseId} open={showUploadModal} onImported={handleImported} />
           </div>
-        )}
+        </div>
 
         {/* Cell Tower Master Overlay (not linked to the active case) */}
         {showTowerModal && (
-          <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-[1100]">
             <div className="relative">
               <button
                 onClick={() => setShowTowerModal(false)}
@@ -130,7 +183,7 @@ export const App: React.FC = () => {
             />
             <button
               type="submit"
-              disabled={agentLoading}
+              disabled={agentLoading || !caseId}
               className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 text-white font-semibold text-sm rounded-lg flex items-center space-x-2 transition-all"
             >
               <Search className="w-4 h-4" />
@@ -166,51 +219,19 @@ export const App: React.FC = () => {
 
         {/* View Mode Tabs */}
         <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <div className="flex space-x-2">
-            <button
-              onClick={() => setActiveTab('GRID')}
-              className={`px-4 py-2 rounded-lg text-sm font-semibold flex items-center space-x-2 transition-all ${
-                activeTab === 'GRID'
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-slate-900 text-slate-400 hover:bg-slate-800'
-              }`}
-            >
-              <Table className="w-4 h-4" />
-              <span>Data Grid</span>
-            </button>
-            <button
-              onClick={() => setActiveTab('GRAPH')}
-              className={`px-4 py-2 rounded-lg text-sm font-semibold flex items-center space-x-2 transition-all ${
-                activeTab === 'GRAPH'
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-slate-900 text-slate-400 hover:bg-slate-800'
-              }`}
-            >
-              <Network className="w-4 h-4" />
-              <span>Link Network Graph</span>
-            </button>
-            <button
-              onClick={() => setActiveTab('MAP')}
-              className={`px-4 py-2 rounded-lg text-sm font-semibold flex items-center space-x-2 transition-all ${
-                activeTab === 'MAP'
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-slate-900 text-slate-400 hover:bg-slate-800'
-              }`}
-            >
-              <MapPin className="w-4 h-4" />
-              <span>Cell Tower Map</span>
-            </button>
-            <button
-              onClick={() => setActiveTab('IPDR')}
-              className={`px-4 py-2 rounded-lg text-sm font-semibold flex items-center space-x-2 transition-all ${
-                activeTab === 'IPDR'
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-slate-900 text-slate-400 hover:bg-slate-800'
-              }`}
-            >
-              <PhoneCall className="w-4 h-4" />
-              <span>IPDR Apps</span>
-            </button>
+          <div className="flex flex-wrap gap-2">
+            {TABS.map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                onClick={() => setActiveTab(id)}
+                className={`px-4 py-2 rounded-lg text-sm font-semibold flex items-center space-x-2 transition-all ${
+                  activeTab === id ? 'bg-blue-600 text-white' : 'bg-slate-900 text-slate-400 hover:bg-slate-800'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span>{label}</span>
+              </button>
+            ))}
           </div>
           <span className="text-xs text-slate-500 font-semibold">
             {queryResults
@@ -231,11 +252,28 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {activeTab === 'IPDR' && <IpdrAnalysisPanel caseId={caseId} refreshKey={uploadCount} />}
+          {activeTab === 'IPDR' && (
+            <IpdrAnalysisPanel
+              key={caseId}
+              caseId={caseId}
+              refreshKey={uploadCount}
+              onOpenNumber={showNumber}
+              onAnalysed={() => setAnalysisCount((c) => c + 1)}
+            />
+          )}
+
+          {/* Kept mounted so a search survives looking at another tab */}
+          <div className={activeTab === 'AREA' ? '' : 'hidden'}>
+            <AreaSearchPanel caseId={caseId} refreshKey={uploadCount + analysisCount} onOpenNumber={showNumber} />
+          </div>
+          <div className={activeTab === 'IDENTITY' ? '' : 'hidden'}>
+            <IdentityPanel caseId={caseId} refreshKey={uploadCount} target={openNumber} />
+          </div>
 
           {/* Kept mounted so the map and its state survive tab switches */}
           <div className={activeTab === 'MAP' ? '' : 'hidden'}>
             <LocationPanel
+              key={caseId}
               caseId={caseId}
               answer={queryResults?.kind === 'LOCATION' ? queryResults.location ?? null : null}
               queryResult={queryResults}

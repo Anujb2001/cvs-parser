@@ -8,7 +8,7 @@ from app.core import database
 from app.core.database import init_postgres_pool
 from app.core.schema import apply_clickhouse_migrations, apply_postgres_migrations
 from app.core.ip_owner import load_ip_owners
-from app.api import ingestion, analytics, agent, towers, locations, ipdr
+from app.api import ingestion, analytics, agent, towers, locations, ipdr, area, identity, cases
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -53,11 +53,14 @@ app.add_middleware(
 )
 
 # Mount API Routers
+app.include_router(cases.router, prefix=f"{settings.API_V1_STR}/cases", tags=["Cases"])
 app.include_router(ingestion.router, prefix=f"{settings.API_V1_STR}/ingest", tags=["Ingestion"])
 app.include_router(analytics.router, prefix=f"{settings.API_V1_STR}/analytics", tags=["Analytics"])
 app.include_router(agent.router, prefix=f"{settings.API_V1_STR}/agent", tags=["AI Agent"])
 app.include_router(towers.router, prefix=f"{settings.API_V1_STR}/towers", tags=["Cell Towers"])
 app.include_router(locations.router, prefix=f"{settings.API_V1_STR}/locations", tags=["Locations"])
+app.include_router(area.router, prefix=f"{settings.API_V1_STR}/area", tags=["Area Search"])
+app.include_router(identity.router, prefix=f"{settings.API_V1_STR}/identity", tags=["Numbers and IMEIs"])
 app.include_router(ipdr.router, prefix=f"{settings.API_V1_STR}/ipdr", tags=["IPDR Analysis"])
 
 @app.get("/health")
