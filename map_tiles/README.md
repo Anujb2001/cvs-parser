@@ -1,12 +1,28 @@
 # Offline map tiles
 
-The **Cell Tower Map** tab draws its base map from this folder. Nothing is fetched from the internet. The frontend's nginx serves the folder at `/tiles/{z}/{x}/{y}.png` (see `docker-compose.yml` and `frontend/nginx.conf`).
+The **Cell Tower Map** tab draws its base map from this folder. Nothing is fetched from the internet. The frontend's nginx serves the folder at `/tiles/` (see `docker-compose.yml` and `frontend/nginx.conf`).
 
 The tiles are not in git (they are large). Install them on each station once.
 
 If the folder is empty, the map still works: towers, trails and companions are drawn on a plain dark background, and a note at the bottom of the map says the base map is missing.
 
-## Layout
+## Recommended: one street map file
+
+`map_tiles/base.pmtiles` is a vector street map (roads, towns, place names) of all India, built from OpenStreetMap. It is used whenever the file exists; otherwise the map falls back to the PNG tiles below.
+
+On a machine with internet access, get the `pmtiles` tool from the [go-pmtiles releases](https://github.com/protomaps/go-pmtiles/releases), pick a recent build date from <https://maps.protomaps.com/builds/>, and run:
+
+```bash
+pmtiles extract https://build.protomaps.com/YYYYMMDD.pmtiles base.pmtiles \
+  --bbox=68,6,97.5,37.3 --maxzoom=14
+pmtiles verify base.pmtiles
+```
+
+This is about 2.6 GB (5.5 GB with `--maxzoom=15`). Always extract the whole country: a smaller box would tell the download server which area you are interested in. Copy the file to `map_tiles/base.pmtiles` on each station and reload the page.
+
+Boundaries are drawn as OpenStreetMap has them and may differ from the official Survey of India boundaries.
+
+## Alternative: PNG tiles
 
 ```text
 map_tiles/
@@ -15,7 +31,7 @@ map_tiles/
 
 Zoom levels: 0–10 is enough to find a city, and 11–16 shows streets around the towers. Size grows about 4× per zoom level. Cover only the circles you work in (e.g. Delhi NCR) at the higher zooms.
 
-## Getting tiles
+### Getting PNG tiles
 
 Prepare them on a machine with internet access, then copy them to the station on approved media.
 
