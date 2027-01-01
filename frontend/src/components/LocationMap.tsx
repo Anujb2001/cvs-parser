@@ -1,12 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import { PMTiles } from 'pmtiles';
+import { leafletLayer } from 'protomaps-leaflet';
+
+// protomaps-leaflet extends the global Leaflet object
+(window as unknown as { L: typeof L }).L = L;
 
 /**
- * Offline base map. Tiles are served by the frontend's nginx from the local
- * map_tiles/ folder (see map_tiles/README.md); nothing is fetched from the internet.
- * Override with VITE_TILE_URL at build time.
+ * Offline base map, served by the frontend's nginx from the local map_tiles/ folder
+ * (see map_tiles/README.md); nothing is fetched from the internet. The vector street
+ * map base.pmtiles is used when installed, otherwise PNG tiles (VITE_TILE_URL).
  */
+const VECTOR_MAP_URL = '/tiles/base.pmtiles';
+const ATTRIBUTION = '© OpenStreetMap contributors (offline copy)';
 const TILE_URL: string = import.meta.env.VITE_TILE_URL || '/tiles/{z}/{x}/{y}.png';
 const TILE_MAX_ZOOM = Number(import.meta.env.VITE_TILE_MAX_ZOOM || 18);
 // Centre of India, used before there is anything to show
@@ -101,18 +108,41 @@ export const LocationMap: React.FC<LocationMapProps> = ({ points, path, selected
   useEffect(() => {
     if (!containerRef.current) return;
     const map = L.map(containerRef.current, { preferCanvas: false, zoomControl: true }).setView(DEFAULT_VIEW, 5);
-    let loaded = 0;
-    let failed = 0;
-    L.tileLayer(TILE_URL, { maxZoom: TILE_MAX_ZOOM, attribution: '© OpenStreetMap contributors (offline copy)' })
-      .on('tileload', () => {
-        loaded += 1;
+    map.setMaxZoom(TILE_MAX_ZOOM);
+    let removed = false;
+    const addRasterTiles = () => {
+      let loaded = 0;
+      let failed = 0;
+      L.tileLayer(TILE_URL, { maxZoom: TILE_MAX_ZOOM, attribution: ATTRIBUTION })
+        .on('tileload', () => {
+          loaded += 1;
+          setTiles('ok');
+        })
+        .on('tileerror', () => {
+          failed += 1;
+          if (!loaded && failed >= 4) setTiles('missing');
+        })
+        .addTo(map);
+    };
+    const vectorMap = new PMTiles(new URL(VECTOR_MAP_URL, window.location.origin).href);
+    vectorMap.getHeader().then(
+      (header) => {
+        if (removed) return;
+        const layer = leafletLayer({
+          url: vectorMap,
+          flavor: 'light',
+          lang: 'en',
+          maxDataZoom: header.maxZoom,
+          maxZoom: TILE_MAX_ZOOM,
+          attribution: ATTRIBUTION,
+        }) as unknown as L.GridLayer;
+        layer.addTo(map);
         setTiles('ok');
-      })
-      .on('tileerror', () => {
-        failed += 1;
-        if (!loaded && failed >= 4) setTiles('missing');
-      })
-      .addTo(map);
+      },
+      () => {
+        if (!removed) addRasterTiles();
+      },
+    );
     // Plain text instead of Leaflet's default link to leafletjs.com (air-gapped)
     map.attributionControl.setPrefix('Leaflet');
     L.control.scale({ imperial: false }).addTo(map);
@@ -131,6 +161,7 @@ export const LocationMap: React.FC<LocationMapProps> = ({ points, path, selected
     });
     observer.observe(containerRef.current);
     return () => {
+      removed = true;
       observer.disconnect();
       map.remove();
       mapRef.current = null;

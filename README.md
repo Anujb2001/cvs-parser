@@ -86,7 +86,7 @@ cvs-parser/
 │       └── init-scripts/01-init-postgis.sql    # Postgres schema (users, cases, SDR, towers, audit)
 ├── scripts/clickhouse-init.sql     # ClickHouse schema for new volumes (cdr/ipdr/gprs tables + TTL)
 ├── scripts/mbtiles_to_folder.py    # Unpack a raster .mbtiles into map_tiles/ for the offline map
-├── map_tiles/                      # Offline base-map tiles {z}/{x}/{y}.png (not in git, see its README)
+├── map_tiles/                      # Offline base map: base.pmtiles or {z}/{x}/{y}.png (not in git, see its README)
 ├── ip_data/                        # Offline IP owner database ip2asn-combined.tsv.gz (not in git, see its README)
 │
 ├── backend/
@@ -337,7 +337,7 @@ How records are matched ([locations.py](backend/app/api/locations.py)):
 - **Coordinates** come from the record, or from the tower master at query time if the background update has not reached the record yet. Cells not in the master are listed under the map, so the officer knows which tower file to import.
 - At most 5,000 records are drawn on the trail. Tower counts, night stay and day location always use all records.
 
-**Offline base map:** tiles are served by the frontend nginx from `map_tiles/` (mounted read-only). Without tiles the map still works on a blank background and says so. See [map_tiles/README.md](map_tiles/README.md) for how to install tiles. Leaflet, its CSS and the markers are bundled, and the page makes no request outside the station.
+**Offline base map:** the street map `map_tiles/base.pmtiles` (or PNG tiles) is served by the frontend nginx from `map_tiles/` (mounted read-only). Without it the map still works on a blank background and says so. See [map_tiles/README.md](map_tiles/README.md) for how to install tiles. Leaflet, its CSS and the markers are bundled, and the page makes no request outside the station.
 
 ### 7. IPDR calling-app analysis
 
@@ -705,7 +705,7 @@ The design documents describe the finished platform. These items are where the c
 - Postgres tables (cases, users, SDR, audit) are created but unused: no login/RBAC, case management, SDR lookup or audit logging.
 - The link graph (Cytoscape) tab is a placeholder.
 - The map plots only the AI result rows already loaded in the grid (the first 1,000 until you scroll).
-- The map needs offline tiles installed in `map_tiles/` (not shipped). Heatmaps, geofences and azimuth sectors are not drawn yet.
+- The map needs the offline base map installed in `map_tiles/` (not shipped). Heatmaps, geofences and azimuth sectors are not drawn yet.
 - No PDF/Excel export, no LangGraph multi-step agent, and no separate read-only (`analyst_readonly`) ClickHouse user for the agent.
 
 **Different from the air-gap / deployment rules in CLAUDE.md**
