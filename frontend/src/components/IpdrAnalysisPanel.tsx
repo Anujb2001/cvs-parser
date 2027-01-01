@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, ChevronDown, ChevronRight, Loader2, MessageSquare, PhoneCall, Play, X } from 'lucide-react';
 import { DataGrid } from './DataGrid';
 import { DestinationOwners } from './DestinationOwners';
+import { IpInvestigation } from './IpInvestigation';
 import { analyseIpdr, getIpdrEvents, getIpdrSignatures, getIpdrSummary } from '../services/api';
 import {
   AgentQueryResult,
@@ -11,11 +12,14 @@ import {
   IpdrEventFilter,
   VoipSignature,
 } from '../types/forensic';
+import { fmtTs, n } from '../utils/format';
 
 interface Props {
   caseId: string;
   /** Changes after an upload, so a stale result is noticed without reopening the tab. */
   refreshKey: number;
+  onOpenNumber: (number: string) => void;
+  onAnalysed: () => void;
 }
 
 type CategoryView = AppCategory | 'ALL';
@@ -26,15 +30,6 @@ const CONFIDENCE_STYLE: Record<Confidence, string> = {
   LOW: 'bg-slate-700/40 text-slate-300 border-slate-600',
 };
 const CONFIDENCE_ORDER: Confidence[] = ['HIGH', 'MEDIUM', 'LOW'];
-
-/** '2026-07-07 08:15:00' -> '07-07-2026 08:15' (day first, as officers write dates). */
-function fmtTs(ts: string | null | undefined): string {
-  if (!ts) return '—';
-  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(ts);
-  return m ? `${m[3]}-${m[2]}-${m[1]} ${m[4]}:${m[5]}` : ts;
-}
-
-const n = (v: number) => v.toLocaleString();
 
 const ConfidenceBadges: React.FC<{ counts: Partial<Record<Confidence, number>> }> = ({ counts }) => (
   <div className="flex flex-wrap gap-1">
@@ -62,7 +57,7 @@ function filterLabel(f: IpdrEventFilter): string {
  * IPDR calling-app analysis: which numbers used WhatsApp, Telegram, Signal, ...
  * calls, recognised from the destination IP and port of each IPDR record.
  */
-export const IpdrAnalysisPanel: React.FC<Props> = ({ caseId, refreshKey }) => {
+export const IpdrAnalysisPanel: React.FC<Props> = ({ caseId, refreshKey, onOpenNumber, onAnalysed }) => {
   const [summary, setSummary] = useState<IpdrAnalysisSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState(false);
@@ -76,7 +71,7 @@ export const IpdrAnalysisPanel: React.FC<Props> = ({ caseId, refreshKey }) => {
   const caseRef = useRef(caseId);
   caseRef.current = caseId;
 
-  // The case ID is typed in the header: wait for a pause before loading
+  // A short wait, so that several imports finishing together load it once
   useEffect(() => {
     const id = caseId.trim();
     setSummary(null);
@@ -120,6 +115,7 @@ export const IpdrAnalysisPanel: React.FC<Props> = ({ caseId, refreshKey }) => {
     setError(null);
     try {
       setSummary(await analyseIpdr(caseId.trim()));
+      onAnalysed();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -327,7 +323,11 @@ export const IpdrAnalysisPanel: React.FC<Props> = ({ caseId, refreshKey }) => {
                             >
                               <td className="px-3 py-2 font-mono">
                                 {r.msisdn || <span className="text-slate-600">(no number)</span>}
-                                {r.source_type === 'DUMP' && <span className="ml-1 text-[10px] text-amber-400">dump</span>}
+                                {r.source_type !== 'MOBILE' && (
+                                  <span className="ml-1 text-[10px] text-amber-400">
+                                    {r.source_type === 'DUMP' ? 'dump' : 'app dump'}
+                                  </span>
+                                )}
                               </td>
                               <td className="px-3 py-2">{r.app}</td>
                               <td className="px-3 py-2 text-right font-mono">{n(r.records)}</td>
@@ -369,6 +369,13 @@ export const IpdrAnalysisPanel: React.FC<Props> = ({ caseId, refreshKey }) => {
 
       {/* Works on the raw records, so it does not wait for an analysis */}
       {hasRaw && <DestinationOwners caseId={caseId} refreshKey={refreshKey} />}
+
+      <IpInvestigation
+        caseId={caseId}
+        refreshKey={refreshKey}
+        analysed={summary?.analysed ?? false}
+        onOpenNumber={onOpenNumber}
+      />
 
       {/* The rules, so an officer can say why a record was attributed to an app */}
       <div className="border-t border-slate-800 pt-3">

@@ -36,6 +36,10 @@ interface LocationMapProps {
   /** The map re-fits to the points whenever this changes. */
   fitKey: string;
   onSelect?: (key: string) => void;
+  /** Search area: the place itself and the ring around it, in metres. */
+  area?: { lat: number; lon: number; radius: number; buffer: number } | null;
+  /** Called with the clicked place. The pointer becomes a cross. */
+  onPick?: (lat: number, lon: number) => void;
 }
 
 /** Popup content as DOM nodes: values come from operator files, so never as HTML. */
@@ -80,7 +84,7 @@ function numberedIcon(point: MapPoint): L.DivIcon {
   return L.divIcon({ html: el, className: '', iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
 }
 
-export const LocationMap: React.FC<LocationMapProps> = ({ points, path, selectedKey, fitKey, onSelect }) => {
+export const LocationMap: React.FC<LocationMapProps> = ({ points, path, selectedKey, fitKey, onSelect, area, onPick }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerRef = useRef<L.LayerGroup | null>(null);
@@ -88,6 +92,9 @@ export const LocationMap: React.FC<LocationMapProps> = ({ points, path, selected
   const pendingFitRef = useRef<L.LatLngBounds | null>(null);
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
+  const onPickRef = useRef(onPick);
+  onPickRef.current = onPick;
+  const areaLayerRef = useRef<L.LayerGroup | null>(null);
   const [tiles, setTiles] = useState<'unknown' | 'ok' | 'missing'>('unknown');
 
   // Create the map once
@@ -109,7 +116,9 @@ export const LocationMap: React.FC<LocationMapProps> = ({ points, path, selected
     // Plain text instead of Leaflet's default link to leafletjs.com (air-gapped)
     map.attributionControl.setPrefix('Leaflet');
     L.control.scale({ imperial: false }).addTo(map);
+    areaLayerRef.current = L.layerGroup().addTo(map);
     layerRef.current = L.layerGroup().addTo(map);
+    map.on('click', (e) => onPickRef.current?.(e.latlng.lat, e.latlng.wrap().lng));
     mapRef.current = map;
     // The map starts on a hidden tab: re-measure when it becomes visible or resizes
     const observer = new ResizeObserver(() => {
@@ -148,6 +157,7 @@ export const LocationMap: React.FC<LocationMapProps> = ({ points, path, selected
             weight: p.emphasis ? 3 : 1.5,
             fillColor: p.color,
             fillOpacity: 0.55,
+            bubblingMouseEvents: false, // a click on a tower is not a click on the map
           });
       marker.bindPopup(popupContent(p)).bindTooltip(p.title, { direction: 'top' });
       marker.on('click', () => onSelectRef.current?.(p.key));
@@ -156,11 +166,34 @@ export const LocationMap: React.FC<LocationMapProps> = ({ points, path, selected
     }
   }, [points, path]);
 
-  // Fit to the points when the data set changes
+  // Draw the search area, under the points
+  useEffect(() => {
+    const layer = areaLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+    if (!area) return;
+    const centre: [number, number] = [area.lat, area.lon];
+    if (area.buffer > 0) {
+      L.circle(centre, {
+        radius: area.radius + area.buffer,
+        color: '#f59e0b',
+        weight: 1.5,
+        dashArray: '6 6',
+        fillOpacity: 0.05,
+        interactive: false,
+      }).addTo(layer);
+    }
+    L.circle(centre, { radius: area.radius, color: '#38bdf8', weight: 2, fillOpacity: 0.08, interactive: false }).addTo(layer);
+    L.circleMarker(centre, { radius: 4, color: '#fff', fillColor: '#ef4444', fillOpacity: 1, weight: 2, interactive: false }).addTo(layer);
+  }, [area]);
+
+  // Fit to the area or the points when the data set changes
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || points.length === 0) return;
-    const bounds = L.latLngBounds(points.map((p) => [p.lat, p.lon] as [number, number])).pad(0.2);
+    if (!map || (points.length === 0 && !area)) return;
+    const bounds = area
+      ? L.latLng(area.lat, area.lon).toBounds(2.2 * (area.radius + area.buffer))
+      : L.latLngBounds(points.map((p) => [p.lat, p.lon] as [number, number])).pad(0.2);
     // A hidden map has no size: fit once it is shown
     if (!containerRef.current?.offsetWidth) pendingFitRef.current = bounds;
     else map.fitBounds(bounds, { maxZoom: 15 });
@@ -178,7 +211,7 @@ export const LocationMap: React.FC<LocationMapProps> = ({ points, path, selected
 
   return (
     <div className="relative h-full w-full">
-      <div ref={containerRef} className="h-full w-full rounded-lg" style={{ background: '#0f172a' }} />
+      <div ref={containerRef} className={`h-full w-full rounded-lg ${onPick ? 'pick-place' : ''}`} style={{ background: '#0f172a' }} />
       {tiles === 'missing' && (
         <div className="absolute top-2 right-2 z-[500] max-w-sm bg-slate-950/90 border border-amber-500/40 text-amber-300 text-[11px] rounded-md px-3 py-2">
           No offline base map installed: towers are shown on a blank background. Put map tiles in{' '}

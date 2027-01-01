@@ -114,7 +114,7 @@ export const DestinationOwners: React.FC<Props> = ({ caseId, refreshKey }) => {
           <input
             value={ip}
             onChange={(e) => setIp(e.target.value)}
-            placeholder="Look up an IP, e.g. 157.49.10.121"
+            placeholder="Look up an IP, e.g. 157.49.1.1"
             className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono w-64 focus:outline-none focus:border-blue-500"
           />
           <button type="submit" className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs font-semibold flex items-center gap-1">

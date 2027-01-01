@@ -12,20 +12,21 @@ the other party:
                   SMS (VOICE_IN / SMS_IN) the number is receiver_id.
 IPDR and GPRS rows have one number, msisdn.
 
-Numbers are compared on their last 10 digits, because the same number appears
-as 9876543210, 919876543210 or 09876543210 depending on operator and file.
+Numbers are compared in their clean form (app/core/numbers.py), because the same
+number appears as 9876543210, 919876543210 or 09876543210 depending on the file.
 """
 
 import asyncio
-import re
-from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from app.api.parse_tower_file import normalize_cgi
 from app.core import database
 from app.core.database import get_clickhouse_client
+from app.core.numbers import number_sql, normalize_number
+from app.core.records import CDR_OTHER, CDR_SUBJECT, TIME_FILTER, located, parse_time, records_sql
 from app.core.tower_locations import TOWER_DICT
 
 router = APIRouter()
@@ -35,27 +36,6 @@ NIGHT_HOURS = "toHour(ts) >= 23 OR toHour(ts) < 6"
 DAY_HOURS = "toHour(ts) >= 9 AND toHour(ts) < 18"
 MAX_EVENTS = 5000
 
-# Number a CDR row's cell belongs to (see module docstring)
-CDR_SUBJECT = "if(operator = 'JIO' AND call_type IN ('VOICE_IN', 'SMS_IN'), receiver_id, caller_id)"
-CDR_OTHER = "if(operator = 'JIO' AND call_type IN ('VOICE_IN', 'SMS_IN'), caller_id, receiver_id)"
-
-
-def digits10(column: str) -> str:
-    """SQL: last 10 digits of a phone-number column."""
-    return f"right(replaceRegexpAll({column}, '[^0-9]', ''), 10)"
-
-
-def normalize_number(raw: str) -> str:
-    """Last 10 digits of a number typed by the officer, or '' if too short."""
-    digits = re.sub(r"\D", "", raw or "")
-    return digits[-10:] if len(digits) >= 10 else ""
-
-
-def _located(cell: str, column: str) -> str:
-    """Stored coordinate, or the tower master's when the record has none yet
-    (e.g. the background location update after a tower import is still running)."""
-    return f"coalesce({column}, dictGetOrNull('{TOWER_DICT}', '{column}', tuple({cell})))"
-
 
 def _records_sql(number_filter: str) -> str:
     """Every CDR / IPDR / GPRS record of the case, one row per record, with the
@@ -64,36 +44,36 @@ def _records_sql(number_filter: str) -> str:
     return f"""
         SELECT * FROM (
             SELECT 'CDR' AS record_type, source_type, operator,
-                   {digits10(CDR_SUBJECT)} AS number,
+                   {number_sql(CDR_SUBJECT)} AS number,
                    call_timestamp AS ts,
                    duration,
                    toString(call_type) AS activity,
                    {CDR_OTHER} AS other_party,
                    {cdr_cell} AS cell,
-                   {_located(cdr_cell, 'latitude')} AS lat,
-                   {_located(cdr_cell, 'longitude')} AS lon,
+                   {located(cdr_cell, 'latitude')} AS lat,
+                   {located(cdr_cell, 'longitude')} AS lon,
                    imei, file_id
             FROM forensic_logs.cdr_records
             WHERE case_id = {{case_id:String}}
             UNION ALL
-            SELECT 'IPDR', source_type, operator, {digits10('msisdn')},
+            SELECT 'IPDR', source_type, operator, {number_sql('msisdn')},
                    session_start, toUInt32(greatest(dateDiff('second', session_start, session_end), 0)),
                    'DATA',
                    if(dest_ip != toIPv4('0.0.0.0'), toString(dest_ip), ifNull(toString(dest_ip_v6), '')),
                    lower(cell_id),
-                   {_located('lower(cell_id)', 'latitude')},
-                   {_located('lower(cell_id)', 'longitude')},
+                   {located('lower(cell_id)', 'latitude')},
+                   {located('lower(cell_id)', 'longitude')},
                    imei, file_id
             FROM forensic_logs.ipdr_records
             WHERE case_id = {{case_id:String}}
             UNION ALL
-            SELECT 'GPRS', source_type, operator, {digits10('msisdn')},
+            SELECT 'GPRS', source_type, operator, {number_sql('msisdn')},
                    session_start, toUInt32(greatest(dateDiff('second', session_start, session_end), 0)),
                    'DATA',
                    ifNull(toString(destination_ip), ''),
                    lower(cgi),
-                   {_located('lower(cgi)', 'latitude')},
-                   {_located('lower(cgi)', 'longitude')},
+                   {located('lower(cgi)', 'latitude')},
+                   {located('lower(cgi)', 'longitude')},
                    imei, file_id
             FROM forensic_logs.gprs_records
             WHERE case_id = {{case_id:String}}
@@ -104,19 +84,6 @@ def _records_sql(number_filter: str) -> str:
     """
 
 
-def _parse_time(value: Optional[str], name: str) -> Optional[str]:
-    """Accept 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM[:SS]' or the HTML 'YYYY-MM-DDTHH:MM'."""
-    if not value:
-        return None
-    text = value.strip().replace("T", " ")
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt).strftime("%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            continue
-    raise HTTPException(status_code=400, detail=f"{name}: use YYYY-MM-DD or YYYY-MM-DD HH:MM.")
-
-
 def _params(case_id: str, number: str, time_from: Optional[str], time_to: Optional[str]) -> dict:
     num = normalize_number(number)
     if not num:
@@ -124,8 +91,8 @@ def _params(case_id: str, number: str, time_from: Optional[str], time_to: Option
     return {
         "case_id": case_id,
         "number": num,
-        "time_from": _parse_time(time_from, "from"),
-        "time_to": _parse_time(time_to, "to"),
+        "time_from": parse_time(time_from, "from"),
+        "time_to": parse_time(time_to, "to"),
     }
 
 
@@ -272,7 +239,7 @@ async def location_companions(
     params = _params(case_id, number, time_from, time_to)
     params["window"] = window_minutes * 60
     target = _records_sql("number = {number:String}")
-    others = _records_sql("number != {number:String} AND length(number) = 10")
+    others = _records_sql("number != {number:String} AND length(number) >= 10 AND NOT match(number, '[A-Za-z]')")
     query = f"""
         SELECT o.number AS number,
                uniqExact(o.cell) AS shared_towers,
@@ -301,6 +268,68 @@ async def location_companions(
         "window_minutes": window_minutes,
         "companions": rows,
     }
+
+
+class CommonPlacesRequest(BaseModel):
+    case_id: str
+    numbers: List[str] = Field(min_length=2, max_length=20)
+    window_minutes: int = Field(15, ge=1, le=240)
+    time_from: Optional[str] = None
+    time_to: Optional[str] = None
+
+
+@router.post("/common")
+async def common_places(req: CommonPlacesRequest):
+    """Where and when two or more numbers were on the same cell.
+
+    meetings: two numbers on one cell within the window (a lead, not proof
+    that they met). places: cells used by at least two of them at any time."""
+    numbers = sorted({normalize_number(n) for n in req.numbers if n.strip()})
+    if "" in numbers:
+        raise HTTPException(400, "Every mobile number needs at least 10 digits.")
+    if len(numbers) < 2:
+        raise HTTPException(400, "Enter at least two different numbers.")
+    params = {
+        "case_id": req.case_id.strip(), "numbers": numbers, "window": req.window_minutes * 60,
+        "time_from": parse_time(req.time_from, "from"), "time_to": parse_time(req.time_to, "to"),
+    }
+    base = f"""SELECT number, cell, ts, lat, lon FROM ({records_sql()})
+               WHERE number IN {{numbers:Array(String)}} AND cell != '' AND {TIME_FILTER}"""
+    meetings_sql = f"""
+        SELECT a.number AS number_a, b.number AS number_b, a.cell AS cell, toDate(a.ts) AS day,
+               any(a.lat) AS lat, any(a.lon) AS lon,
+               uniqExact(a.ts) AS times, toString(min(least(a.ts, b.ts))) AS first_time,
+               toString(max(greatest(a.ts, b.ts))) AS last_time,
+               min(abs(dateDiff('second', a.ts, b.ts))) AS closest_seconds
+        FROM ({base}) AS a INNER JOIN ({base}) AS b ON a.cell = b.cell
+        WHERE a.number < b.number AND abs(dateDiff('second', a.ts, b.ts)) <= {{window:UInt32}}
+        GROUP BY number_a, number_b, cell, day
+        ORDER BY first_time LIMIT 2000"""
+    places_sql = f"""
+        SELECT cell, any(lat) AS lat, any(lon) AS lon, uniqExact(number) AS shared_by,
+               arraySort(groupUniqArray(number)) AS numbers, count() AS records,
+               toString(min(ts)) AS first_seen, toString(max(ts)) AS last_seen
+        FROM ({base}) GROUP BY cell HAVING shared_by >= 2
+        ORDER BY shared_by DESC, records DESC LIMIT 500"""
+
+    def run():
+        client = get_clickhouse_client()
+        return (
+            list(client.query(meetings_sql, parameters=params).named_results()),
+            list(client.query(places_sql, parameters=params).named_results()),
+        )
+
+    try:
+        meetings, places = await asyncio.to_thread(run)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Common-place search failed: {e}")
+    details = await _tower_details(list({r["cell"] for r in meetings + places}))
+    for row in meetings + places:
+        tower = details.get(row["cell"], {})
+        row["address"] = tower.get("site_address") or tower.get("landmark")
+    for row in meetings:
+        row["day"] = str(row["day"])
+    return {"numbers": numbers, "window_minutes": req.window_minutes, "meetings": meetings, "places": places}
 
 
 def plain_rows(profile: Dict[str, Any]) -> Tuple[List[str], List[list]]:

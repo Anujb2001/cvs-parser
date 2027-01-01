@@ -40,9 +40,10 @@ Your job is to convert natural English queries from investigating officers into 
 
 Database Schemas Available:
 
-Every table holds two kinds of records, told apart by the `source_type` column:
+Every table holds three kinds of records, told apart by the `source_type` column:
    - 'MOBILE': records requested for one suspect mobile number
    - 'DUMP':   tower dump, i.e. every number seen on a cell tower (cell ID) in a time window
+   - 'APPDUMP': app dump, i.e. every number that contacted one destination IP (an app's server)
 When the officer asks about a tower dump / dump data, filter `source_type = 'DUMP'`;
 when they ask about a suspect's own CDR/IPDR/GPRS, filter `source_type = 'MOBILE'`.
 If they don't say, do not filter on `source_type`.
@@ -63,7 +64,7 @@ If they don't say, do not filter on `source_type`.
    - `last_cgi` (String) - Cell Global Identity at call end
    - `operator` (LowCardinality(String))
    - `circle` (LowCardinality(String)) - Telecom circle/state region
-   - `source_type` (LowCardinality(String)) - 'MOBILE' or 'DUMP'
+   - `source_type` (LowCardinality(String)) - 'MOBILE', 'DUMP' or 'APPDUMP'
    - `latitude`, `longitude` (Nullable(Float64)) - location of the record's cell tower
    - `file_id` (String)
 
@@ -77,6 +78,7 @@ If they don't say, do not filter on `source_type`.
    - `dest_ip` (IPv4) - Destination IPv4 address ('0.0.0.0' = none, see dest_ip_v6)
    - `dest_ip_v6` (Nullable(IPv6)) - Destination IPv6 address
    - `dest_port` (UInt16)
+   - `event_time` (DateTime 'Asia/Kolkata') - time of this connection; use it for time filters
    - `session_start` (DateTime 'Asia/Kolkata')
    - `session_end` (DateTime 'Asia/Kolkata')
    - `upload_bytes` (UInt64)
@@ -85,7 +87,7 @@ If they don't say, do not filter on `source_type`.
    - `imsi` (String)
    - `cell_id` (String)
    - `operator` (LowCardinality(String))
-   - `source_type` (LowCardinality(String)) - 'MOBILE' or 'DUMP'
+   - `source_type` (LowCardinality(String)) - 'MOBILE', 'DUMP' or 'APPDUMP'
    - `latitude`, `longitude` (Nullable(Float64)) - location of the record's cell tower
    - `file_id` (String)
 
@@ -109,7 +111,7 @@ If they don't say, do not filter on `source_type`.
    - `roaming_circle` (LowCardinality(String))
    - `operator` (LowCardinality(String))
    - `network_type` (LowCardinality(String)) - 2G/4G/5G
-   - `source_type` (LowCardinality(String)) - 'MOBILE' or 'DUMP'
+   - `source_type` (LowCardinality(String)) - 'MOBILE', 'DUMP' or 'APPDUMP'
    - `latitude`, `longitude` (Nullable(Float64)) - location of the record's cell tower
    - `file_id` (String)
 

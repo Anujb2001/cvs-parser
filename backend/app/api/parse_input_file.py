@@ -1,8 +1,8 @@
+from typing import Iterator, Optional
+
 import pandas as pd
-import io
-import ipaddress
-import os
-import re
+
+from app.core.telecom_reader import Layout, read_table
 
 # Date layouts seen in operator files, tried in this order. All are explicit:
 # pandas' own guess with dayfirst=True reads year-first dates such as Jio's
@@ -35,7 +35,14 @@ def parse_datetime(values) -> pd.Series:
     s = s.str.replace(r"(\d{1,2}:\d{2}:\d{2})[.,]\d+$", r"\1", regex=True)
     present = s.notna() & (s != "")
     result = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
-    for fmt in _DATETIME_FORMATS:
+    # The layout of the first value first: most columns then need one pass
+    formats = _DATETIME_FORMATS
+    if present.any():
+        first = s[present].iloc[0]
+        formats = sorted(
+            formats, key=lambda f: pd.isna(pd.to_datetime(first, format=f, errors="coerce"))
+        )
+    for fmt in formats:
         todo = present & result.isna()
         if not todo.any():
             return result
@@ -58,107 +65,78 @@ def parse_datetime(values) -> pd.Series:
     return result
 
 
-def parse_cdr_to_dataset(filepath):
-    """
-    Enhanced CDR parser to handle CSV, TXT, and Excel (XLS/XLSX) files.
-    Automatically identifies the header, maps columns, extracts call types, and formats timestamps.
-    """
-    
-    is_excel = filepath.lower().endswith(('.xls', '.xlsx'))
-    
-    header_keywords = [
-        'calling', 'called', 'imei', 'imsi', 'duration', 'date', 
-        'time', 'cell', 'target', 'party', 'dur(s)', 'mobile no', 'cgi'
-    ]
-    
-    # =========================================================================
-    # 1. READ FILE & EXTRACT DATAFRAME
-    # =========================================================================
-    
-    if is_excel:
-        xls = pd.ExcelFile(filepath)
-        target_sheet = xls.sheet_names[0]
-        
-        for sheet in xls.sheet_names:
-            df_tmp = pd.read_excel(xls, sheet_name=sheet, header=None, nrows=40)
-            if len(df_tmp.dropna(how='all')) > 0:
-                target_sheet = sheet
-                break
+CDR_LAYOUT = Layout(
+    header_keywords=(
+        'calling', 'called', 'imei', 'imsi', 'duration', 'date',
+        'time', 'cell', 'target', 'party', 'dur(s)', 'mobile no', 'cgi',
+    ),
+    banner_prefixes=("input value", "report", "from date", "till date", "msisdn :", "cellid :"),
+    excel_banner_prefixes=("input value", "gprs of cell id", "---", "report", "msisdn :"),
+    min_keywords=3,
+    min_delimiters=4,
+    footer_keywords=(
+        "this is system generated", "disclaimer", "signature is not required",
+        "note :-", "lrn :-", "call_forward",
+    ),
+)
+IPDR_LAYOUT = Layout(
+    header_keywords=(
+        "ip address", "destination", "translated", "port", "volume", "session",
+        "imei", "imsi", "msisdn", "downlink", "uplink", "source ip",
+    ),
+    banner_prefixes=("input value", "report", "from date", "till date"),
+    excel_banner_prefixes=("input value", "gprs", "---", "report", "msisdn :"),
+    min_keywords=3,
+    min_delimiters=4,
+    footer_keywords=(
+        "this is system generated", "disclaimer", "signature is not required",
+        "note :-", "lrn :-", "end of report",
+    ),
+)
+# Extended header keywords across VI, Jio, and Airtel GPRS layouts
+GPRS_LAYOUT = Layout(
+    header_keywords=(
+        "mobile no", "msisdn", "ip address", "source ip", "downlink", "uplink",
+        "total vol", "session start", "session end", "imei", "imsi", "cgi",
+        "translated ip", "destination ip", "roaming circle",
+    ),
+    banner_prefixes=("input value", "report", "from date", "till date"),
+    excel_banner_prefixes=(),
+    min_keywords=2,
+    min_delimiters=3,
+    footer_keywords=(
+        "this is system generated", "disclaimer", "signature is not required",
+        "note :-", "end of report", "total records",
+    ),
+)
 
-        df_raw = pd.read_excel(xls, sheet_name=target_sheet, header=None, nrows=40)
-        best_idx, max_score = 0, -1
 
-        for idx, row in df_raw.iterrows():
-            row_vals = [str(v).strip().lower() for v in row.values if pd.notna(v) and str(v).strip() != '']
-            if len(row_vals) < 2:
-                continue
-                
-            row_str = " ".join(row_vals)
-            if row_str.startswith(("input value", "gprs of cell id", "---", "report", "msisdn :")):
-                continue
+def iter_dataset(file_type: str, filepath: str, chunk_rows: Optional[int] = None) -> Iterator[pd.DataFrame]:
+    """Parse a CDR / IPDR / GPRS file batch by batch into the standard columns.
+    chunk_rows None: the whole file as one batch."""
+    layout, transform = {
+        "CDR": (CDR_LAYOUT, _transform_cdr),
+        "IPDR": (IPDR_LAYOUT, _transform_ipdr),
+        "GPRS": (GPRS_LAYOUT, _transform_gprs),
+    }[file_type]
+    for batch in read_table(filepath, layout, chunk_rows):
+        yield transform(batch)
 
-            score = sum(1 for kw in header_keywords if any(kw in val for val in row_vals))
-            if score > max_score:
-                max_score = score
-                best_idx = idx
-                
-        df = pd.read_excel(xls, sheet_name=target_sheet, skiprows=best_idx, dtype=str)
-        
-    else:
-        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-            lines = f.readlines()
-            
-        cleaned_lines = [line for line in lines if not line.strip().startswith('---')]
-        
-        header_idx = -1
-        best_delim = ','
-        
-        for i, line in enumerate(cleaned_lines[:50]):
-            line_lower = line.strip().lower()
-            if not line_lower or line_lower.startswith(("input value", "report", "from date", "till date", "msisdn :", "cellid :")):
-                continue
 
-            delims = [',', '\t', ';', '|']
-            counts = {d: line_lower.count(d) for d in delims}
-            chosen_delim = max(counts, key=counts.get)
-            
-            if counts[chosen_delim] < 1:
-                continue
-            
-            matches = sum(1 for kw in header_keywords if kw in line_lower)
-            if matches >= 3 and counts[chosen_delim] >= 4:
-                header_idx = i
-                best_delim = chosen_delim
-                break
-                
-        if header_idx == -1:
-            raise ValueError(f"Could not dynamically identify the header row in {filepath}.")
-            
-        csv_data = ''.join(cleaned_lines[header_idx:])
-        df = pd.read_csv(io.StringIO(csv_data), skipinitialspace=True, sep=best_delim, on_bad_lines='skip', low_memory=False, dtype=str, index_col=False)
+def parse_cdr_to_dataset(filepath: str) -> pd.DataFrame:
+    return next(iter_dataset("CDR", filepath))
 
-    # =========================================================================
-    # 2. CLEAN UP & MAP DATAFRAME
-    # =========================================================================
-    
-    disclaimer_keywords = ["this is system generated", "disclaimer", "signature is not required", "note :-", "lrn :-", "call_forward"]
-    valid_rows = []
-    
-    for _, row in df.iterrows():
-        row_str = " ".join([str(val) for val in row.values if pd.notna(val)]).lower()
-        if any(keyword in row_str for keyword in disclaimer_keywords):
-            break
-        valid_rows.append(row)
-        
-    if not valid_rows:
-        raise ValueError("No valid data rows found after parsing.")
-        
-    # Drop blank separator lines (e.g. ",,,," above an Airtel footer)
-    df = pd.DataFrame(valid_rows).dropna(how="all")
-    
-    for col in df.columns:
-        df[col] = df[col].astype(str).str.strip().str.strip("'")
-        
+
+def parse_ipdr_to_dataset(filepath: str) -> pd.DataFrame:
+    return next(iter_dataset("IPDR", filepath))
+
+
+def parse_gprs_to_dataset(filepath: str) -> pd.DataFrame:
+    return next(iter_dataset("GPRS", filepath))
+
+
+def _transform_cdr(df: pd.DataFrame) -> pd.DataFrame:
+    """CDR rows of any operator -> the standard CDR columns."""
     orig_cols = df.columns.astype(str).tolist()
     orig_cols_lower = [c.strip().lower() for c in orig_cols]
     
@@ -178,11 +156,11 @@ def parse_cdr_to_dataset(filepath):
         'operator': ['operator', 'network', 'roam nw', 'circle'],
         'raw_call_type': ['call type', 'call_type'],
         'raw_service_type': ['service type', 'service_type'],
-        # Airtel: "28.606533/76.974095" for the first cell
+        # Airtel: "28.600100/77.200100" for the first cell
         'cgi_latlong': ['first cgi lat/long'],
     }
     
-    std_df = pd.DataFrame()
+    std_df = pd.DataFrame(index=df.index)
     
     for std_col, variations in column_mappings.items():
         found_col = None
@@ -238,13 +216,7 @@ def parse_cdr_to_dataset(filepath):
             return f"VOICE_{direction}"
         return None
 
-    def map_call_type_string(row_idx):
-        from_columns = classify_call_type(
-            std_df['raw_call_type'].iat[row_idx], std_df['raw_service_type'].iat[row_idx]
-        )
-        if from_columns:
-            return from_columns
-
+    def call_type_from_row(row_idx):
         # Fallback for layouts without call-type columns: scan the whole row.
         row = df.iloc[row_idx]
         row_str = " ".join([str(val).upper() for val in row.values if pd.notna(val)])
@@ -271,7 +243,10 @@ def parse_cdr_to_dataset(filepath):
             
         return "VOICE_IN"
 
-    std_df['call_type'] = [map_call_type_string(i) for i in range(len(df))]
+    # A file has a handful of different type values: classify each once
+    pairs = list(zip(std_df['raw_call_type'], std_df['raw_service_type']))
+    known = {pair: classify_call_type(*pair) for pair in set(pairs)}
+    std_df['call_type'] = [known[pair] or call_type_from_row(i) for i, pair in enumerate(pairs)]
             
     # Handle Timestamps dynamically
     date_col = next((orig_cols[i] for i, c in enumerate(orig_cols_lower) if 'date' in c or 'start date' in c), None)
@@ -309,154 +284,8 @@ def parse_cdr_to_dataset(filepath):
 
 
 
-def parse_ipdr_to_dataset(filepath):
-    """Parses telecom IPDR (Excel or CSV) files from Jio, VI, or Airtel
-
-    into a standardized dataset.
-    """
-
-    is_excel = filepath.lower().endswith((".xls", ".xlsx"))
-
-    # Common keywords to locate the IPDR header row
-    header_keywords = [
-        "ip address",
-        "destination",
-        "translated",
-        "port",
-        "volume",
-        "session",
-        "imei",
-        "imsi",
-        "msisdn",
-        "downlink",
-        "uplink",
-        "source ip",
-    ]
-
-    # =========================================================================
-    # 1. READ FILE & EXTRACT DATAFRAME
-    # =========================================================================
-
-    if is_excel:
-        xls = pd.ExcelFile(filepath)
-        target_sheet = xls.sheet_names[0]
-
-        for sheet in xls.sheet_names:
-            df_tmp = pd.read_excel(
-                xls, sheet_name=sheet, header=None, nrows=40
-            )
-            if len(df_tmp.dropna(how="all")) > 0:
-                target_sheet = sheet
-                break
-
-        df_raw = pd.read_excel(
-            xls, sheet_name=target_sheet, header=None, nrows=40
-        )
-        best_idx, max_score = 0, -1
-
-        for idx, row in df_raw.iterrows():
-            row_vals = [
-                str(v).strip().lower()
-                for v in row.values
-                if pd.notna(v) and str(v).strip() != ""
-            ]
-            if len(row_vals) < 2:
-                continue
-
-            row_str = " ".join(row_vals)
-            if row_str.startswith(
-                ("input value", "gprs", "---", "report", "msisdn :")
-            ):
-                continue
-
-            score = sum(
-                1
-                for kw in header_keywords
-                if any(kw in val for val in row_vals)
-            )
-            if score > max_score:
-                max_score = score
-                best_idx = idx
-
-        df = pd.read_excel(
-            xls, sheet_name=target_sheet, skiprows=best_idx, dtype=str
-        )
-
-    else:
-        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
-
-        cleaned_lines = [
-            line for line in lines if not line.strip().startswith("---")
-        ]
-        header_idx, best_delim = -1, ","
-
-        for i, line in enumerate(cleaned_lines[:50]):
-            line_lower = line.strip().lower()
-            if not line_lower or line_lower.startswith(
-                ("input value", "report", "from date", "till date")
-            ):
-                continue
-
-            delims = [",", "\t", ";", "|"]
-            counts = {d: line_lower.count(d) for d in delims}
-            chosen_delim = max(counts, key=counts.get)
-
-            if counts[chosen_delim] < 1:
-                continue
-
-            matches = sum(1 for kw in header_keywords if kw in line_lower)
-            if matches >= 3 and counts[chosen_delim] >= 4:
-                header_idx = i
-                best_delim = chosen_delim
-                break
-
-        if header_idx == -1:
-            raise ValueError(
-                f"Could not dynamically identify the header row in {filepath}."
-            )
-
-        csv_data = "".join(cleaned_lines[header_idx:])
-        df = pd.read_csv(
-            io.StringIO(csv_data),
-            skipinitialspace=True,
-            sep=best_delim,
-            on_bad_lines="skip",
-            low_memory=False,
-            dtype=str,
-            index_col=False,
-        )
-
-    # =========================================================================
-    # 2. CLEAN UP FOOTERS
-    # =========================================================================
-
-    disclaimer_keywords = [
-        "this is system generated",
-        "disclaimer",
-        "signature is not required",
-        "note :-",
-        "lrn :-",
-        "end of report",
-    ]
-    valid_rows = []
-
-    for _, row in df.iterrows():
-        row_str = " ".join(
-            [str(val) for val in row.values if pd.notna(val)]
-        ).lower()
-        if any(keyword in row_str for keyword in disclaimer_keywords):
-            break
-        valid_rows.append(row)
-
-    if not valid_rows:
-        raise ValueError("No valid data rows found after parsing.")
-
-    # Drop blank separator lines (e.g. ",,,," above an Airtel footer)
-    df = pd.DataFrame(valid_rows).dropna(how="all")
-    for col in df.columns:
-        df[col] = df[col].astype(str).str.strip().str.strip("'")
-
+def _transform_ipdr(df: pd.DataFrame) -> pd.DataFrame:
+    """IPDR rows from Jio, VI, or Airtel -> the standard IPDR columns."""
     # =========================================================================
     # 3. MAP COLUMNS DYNAMICALLY
     # =========================================================================
@@ -539,7 +368,7 @@ def parse_ipdr_to_dataset(filepath):
         "longitude": ["cgi longitude"],
     }
 
-    std_df = pd.DataFrame()
+    std_df = pd.DataFrame(index=df.index)
 
     for std_col, variations in column_mappings.items():
         found_col = None
@@ -586,20 +415,11 @@ def parse_ipdr_to_dataset(filepath):
     std_df["public_port"] = std_df["public_port"].where(~no_public_port, std_df["source_port"])
 
     # Fallback logic for IPv6 embedded in IP address columns (e.g. Jio)
-    for idx in std_df.index:
-        p_ip = str(std_df.at[idx, "private_ip"]) if std_df.at[idx, "private_ip"] else ""
-        if ":" in p_ip and (
-            pd.isna(std_df.at[idx, "public_ip_v6"])
-            or std_df.at[idx, "public_ip_v6"] is None
-        ):
-            std_df.at[idx, "public_ip_v6"] = p_ip
-
-        d_ip = str(std_df.at[idx, "dest_ip"]) if std_df.at[idx, "dest_ip"] else ""
-        if ":" in d_ip and (
-            pd.isna(std_df.at[idx, "dest_ip_v6"])
-            or std_df.at[idx, "dest_ip_v6"] is None
-        ):
-            std_df.at[idx, "dest_ip_v6"] = d_ip
+    for ip_col, v6_col in (("private_ip", "public_ip_v6"), ("dest_ip", "dest_ip_v6")):
+        embedded = std_df[ip_col].astype("string").str.contains(":", regex=False).fillna(False).astype(bool)
+        std_df[v6_col] = std_df[v6_col].astype(object).where(
+            ~(embedded & std_df[v6_col].isna()), std_df[ip_col]
+        )
 
     # Identify Date and Time components
     start_date_col = next(
@@ -726,6 +546,7 @@ def parse_ipdr_to_dataset(filepath):
         "apn",
         "pdp_ipv4",
         "pdp_ipv6",
+        "source_port",
     ]
 
     for col in final_columns:
@@ -735,146 +556,8 @@ def parse_ipdr_to_dataset(filepath):
     return std_df[final_columns]
 
 
-def parse_gprs_to_dataset(filepath):
-    """Parses mobile GPRS/IPDR data specifically for Airtel, Jio, and VI telecom formats.
-
-    Supports CSV, TXT, and Excel (.xls, .xlsx) files.
-    """
-    is_excel = filepath.lower().endswith((".xls", ".xlsx"))
-
-    # Extended header keywords across VI, Jio, and Airtel GPRS layouts
-    header_keywords = [
-        "mobile no",
-        "msisdn",
-        "ip address",
-        "source ip",
-        "downlink",
-        "uplink",
-        "total vol",
-        "session start",
-        "session end",
-        "imei",
-        "imsi",
-        "cgi",
-        "translated ip",
-        "destination ip",
-        "roaming circle",
-    ]
-
-    # =========================================================================
-    # 1. READ FILE & LOCATE HEADER ROW
-    # =========================================================================
-    if is_excel:
-        xls = pd.ExcelFile(filepath)
-        target_sheet = xls.sheet_names[0]
-
-        for sheet in xls.sheet_names:
-            df_tmp = pd.read_excel(xls, sheet_name=sheet, header=None, nrows=40)
-            if len(df_tmp.dropna(how="all")) > 0:
-                target_sheet = sheet
-                break
-
-        df_raw = pd.read_excel(
-            xls, sheet_name=target_sheet, header=None, nrows=40
-        )
-        best_idx, max_score = 0, -1
-
-        for idx, row in df_raw.iterrows():
-            row_vals = [
-                str(v).strip().lower()
-                for v in row.values
-                if pd.notna(v) and str(v).strip() != ""
-            ]
-            if len(row_vals) < 2:
-                continue
-
-            score = sum(
-                1
-                for kw in header_keywords
-                if any(kw in val for val in row_vals)
-            )
-            if score > max_score:
-                max_score = score
-                best_idx = idx
-
-        df = pd.read_excel(
-            xls, sheet_name=target_sheet, skiprows=best_idx, dtype=str
-        )
-
-    else:
-        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
-
-        cleaned_lines = [
-            line for line in lines if not line.strip().startswith("---")
-        ]
-        header_idx, best_delim = -1, ","
-
-        for i, line in enumerate(cleaned_lines[:50]):
-            line_lower = line.strip().lower()
-            if not line_lower or line_lower.startswith(
-                ("input value", "report", "from date", "till date")
-            ):
-                continue
-
-            delims = [",", "\t", ";", "|"]
-            counts = {d: line_lower.count(d) for d in delims}
-            chosen_delim = max(counts, key=counts.get)
-
-            if counts[chosen_delim] < 1:
-                continue
-
-            matches = sum(1 for kw in header_keywords if kw in line_lower)
-            if matches >= 2 and counts[chosen_delim] >= 3:
-                header_idx = i
-                best_delim = chosen_delim
-                break
-
-        if header_idx == -1:
-            raise ValueError(
-                f"Could not dynamically identify the header row in {filepath}."
-            )
-
-        csv_data = "".join(cleaned_lines[header_idx:])
-        df = pd.read_csv(
-            io.StringIO(csv_data),
-            skipinitialspace=True,
-            sep=best_delim,
-            on_bad_lines="skip",
-            low_memory=False,
-            dtype=str,
-            index_col=False,
-        )
-
-    # =========================================================================
-    # 2. FILTER INVALID FOOTERS & DISCLAIMERS
-    # =========================================================================
-    disclaimer_keywords = [
-        "this is system generated",
-        "disclaimer",
-        "signature is not required",
-        "note :-",
-        "end of report",
-        "total records",
-    ]
-    valid_rows = []
-
-    for _, row in df.iterrows():
-        row_str = " ".join(
-            [str(val) for val in row.values if pd.notna(val)]
-        ).lower()
-        if any(keyword in row_str for keyword in disclaimer_keywords):
-            break
-        valid_rows.append(row)
-
-    if not valid_rows:
-        raise ValueError("No valid data rows found after parsing.")
-
-    # Drop blank separator lines (e.g. ",,,," above an Airtel footer)
-    df = pd.DataFrame(valid_rows).dropna(how="all")
-    for col in df.columns:
-        df[col] = df[col].astype(str).str.strip().str.strip("'")
-
+def _transform_gprs(df: pd.DataFrame) -> pd.DataFrame:
+    """GPRS / mobile data rows from Airtel, Jio, and VI -> the standard GPRS columns."""
     orig_cols = df.columns.astype(str).tolist()
     orig_cols_lower = [c.strip().lower() for c in orig_cols]
 
@@ -938,7 +621,7 @@ def parse_gprs_to_dataset(filepath):
         "longitude": ["cgi longitude"],
     }
 
-    std_df = pd.DataFrame()
+    std_df = pd.DataFrame(index=df.index)
 
     for std_col, variations in column_mappings.items():
         found_col = None
@@ -965,15 +648,11 @@ def parse_gprs_to_dataset(filepath):
         std_df["network_type"] = df[orig_cols[orig_cols_lower.index("rat")]]
 
     # Separating IPv4 and IPv6 addresses dynamically
-    std_df["ipv4"] = None
-    std_df["ipv6"] = None
-
-    for idx in std_df.index:
-        ip_val = str(std_df.at[idx, "ip_address"])
-        if ":" in ip_val:
-            std_df.at[idx, "ipv6"] = ip_val
-        elif "." in ip_val:
-            std_df.at[idx, "ipv4"] = ip_val
+    address = std_df["ip_address"].astype(str)
+    is_v6 = address.str.contains(":", regex=False)
+    is_v4 = ~is_v6 & address.str.contains(".", regex=False)
+    std_df["ipv4"] = std_df["ip_address"].astype(object).where(is_v4, None)
+    std_df["ipv6"] = std_df["ip_address"].astype(object).where(is_v6, None)
 
     # Airtel gives the IPv6 address in a separate column named just "IP"
     if "ip" in orig_cols_lower:

@@ -1,94 +1,77 @@
+from typing import List, Optional
+
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from typing import List
+from pydantic import BaseModel, Field
+
 from app.core.database import get_clickhouse_client
+from app.core.numbers import is_service_sql, normalize_imei
+from app.core.records import parse_time, records_sql
 
 router = APIRouter()
+
 
 class MatrixQueryRequest(BaseModel):
     case_id: str
     cell_ids: List[str]
     time_start: str
     time_end: str
+    # Towers a number must have been on. Default: all of them
+    min_towers: Optional[int] = Field(None, ge=1)
+
 
 @router.post("/matrix")
-async def tower_dump_matrix_intersect(req: MatrixQueryRequest):
-    """Finds common mobile numbers present across specified cell towers during crime window.
+def tower_dump_matrix_intersect(req: MatrixQueryRequest):
+    """Numbers seen on at least min_towers of the given cell towers in a time window.
 
-    Tower dumps are stored with source_type = 'DUMP' in the same CDR, IPDR and
-    GPRS tables as suspect-mobile data, so all three are searched.
+    Searches the tower dumps (source_type = 'DUMP') in the CDR, IPDR and GPRS
+    tables. Service numbers and SMS senders are left out.
     """
-    ch_client = get_clickhouse_client()
-
     # Operators differ in the case of hex cell IDs (Jio): compare lower-case.
     cell_ids = sorted({c.strip().lower() for c in req.cell_ids if c.strip()})
     if not cell_ids:
         raise HTTPException(status_code=400, detail="Provide at least one cell ID.")
+    required = min(req.min_towers or len(cell_ids), len(cell_ids))
 
-    query = """
-        SELECT msisdn, COUNT(DISTINCT cell) AS towers_matched, groupUniqArray(cell) AS tower_list
-        FROM (
-            SELECT caller_id AS msisdn, lower(cell_id) AS cell, call_timestamp AS seen_at
-            FROM forensic_logs.cdr_records
-            WHERE case_id = {case_id:String} AND source_type = 'DUMP'
-            UNION ALL
-            SELECT msisdn, lower(cell_id) AS cell, session_start AS seen_at
-            FROM forensic_logs.ipdr_records
-            WHERE case_id = {case_id:String} AND source_type = 'DUMP'
-            UNION ALL
-            SELECT msisdn, lower(cgi) AS cell, session_start AS seen_at
-            FROM forensic_logs.gprs_records
-            WHERE case_id = {case_id:String} AND source_type = 'DUMP'
-        )
-        WHERE cell IN {cell_ids:Array(String)}
-          AND seen_at BETWEEN {time_start:DateTime} AND {time_end:DateTime}
-          AND msisdn != ''
-        GROUP BY msisdn
-        HAVING towers_matched = {required_towers:UInt32}
-        ORDER BY towers_matched DESC, msisdn
-    """
-
-    params = {
-        "case_id": req.case_id,
-        "cell_ids": cell_ids,
-        "time_start": req.time_start,
-        "time_end": req.time_end,
-        "required_towers": len(cell_ids),
-    }
-
-    result = ch_client.query(query, parameters=params)
-
+    rows = get_clickhouse_client().query(
+        f"""
+        SELECT number, uniqExact(cell) AS towers_matched, arraySort(groupUniqArray(cell)) AS towers,
+               count() AS records, toString(min(ts)) AS first_seen, toString(max(ts)) AS last_seen
+        FROM ({records_sql()})
+        WHERE source = 'DUMP' AND cell IN {{cell_ids:Array(String)}}
+          AND ts BETWEEN {{time_start:DateTime}} AND {{time_end:DateTime}}
+          AND NOT {is_service_sql('raw_number')}
+        GROUP BY number
+        HAVING towers_matched >= {{required:UInt32}}
+        ORDER BY towers_matched DESC, records DESC, number
+        """,
+        parameters={
+            "case_id": req.case_id.strip(), "cell_ids": cell_ids, "required": required,
+            "time_start": parse_time(req.time_start, "time_start"),
+            "time_end": parse_time(req.time_end, "time_end"),
+        },
+    ).named_results()
+    data = [{"msisdn": row.pop("number"), **row} for row in rows]
     return {
-        "status": "SUCCESS",
-        "matched_count": len(result.result_rows),
-        "data": [
-            {"msisdn": row[0], "towers_matched": row[1], "towers": row[2]}
-            for row in result.result_rows
-        ]
+        "status": "SUCCESS", "min_towers": required, "towers_searched": len(cell_ids),
+        "matched_count": len(data), "data": data,
     }
+
 
 @router.get("/imei-swap/{imei}")
-async def get_sims_for_imei(imei: str, case_id: str):
-    """BR-02: Hardware Swap - List all SIM cards inserted into a single target device IMEI."""
-    ch_client = get_clickhouse_client()
-    
-    query = """
-        SELECT caller_id as msisdn, imsi, operator, min(call_timestamp) as first_seen, max(call_timestamp) as last_seen, count(*) as call_count
-        FROM forensic_logs.cdr_records
-        WHERE case_id = {case_id:String} AND imei = {imei:String}
-        GROUP BY caller_id, imsi, operator
-        ORDER BY first_seen DESC
-    """
-    
-    result = ch_client.query(query, parameters={"case_id": case_id, "imei": imei})
-    
-    return {
-        "target_imei": imei,
-        "sims_found": [
-            {
-                "msisdn": row[0], "imsi": row[1], "operator": row[2],
-                "first_seen": str(row[3]), "last_seen": str(row[4]), "call_count": row[5]
-            }
-            for row in result.result_rows
-        ]
-    }
+def get_sims_for_imei(imei: str, case_id: str):
+    """BR-02: Hardware Swap - List all SIM cards used in one phone, in every record type."""
+    clean = normalize_imei(imei)
+    if not clean:
+        raise HTTPException(status_code=400, detail="An IMEI has 14 to 16 digits.")
+    rows = get_clickhouse_client().query(
+        f"""
+        SELECT number AS msisdn, provider AS operator, toString(min(ts)) AS first_seen,
+               toString(max(ts)) AS last_seen, count() AS record_count,
+               countIf(record_type = 'CDR') AS call_count
+        FROM ({records_sql()})
+        WHERE imei14 = {{imei:String}}
+        GROUP BY msisdn, operator ORDER BY first_seen DESC
+        """,
+        parameters={"case_id": case_id.strip(), "imei": clean},
+    ).named_results()
+    return {"target_imei": clean, "sims_found": list(rows)}

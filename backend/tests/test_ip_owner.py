@@ -53,14 +53,14 @@ def loaded():
 @pytest.mark.parametrize(
     "ip, owner, kind",
     [
-        ("157.49.10.121", "Reliance Jio", ip_owner.MOBILE),  # Jio subscriber (direct call peer)
-        ("2401:4900:81e1:a554:2459:3e95:3187:c8da", "Bharti Airtel (mobile)", ip_owner.MOBILE),
+        ("157.49.1.2", "Reliance Jio", ip_owner.MOBILE),  # Jio subscriber (direct call peer)
+        ("2401:4900:4900::2", "Bharti Airtel (mobile)", ip_owner.MOBILE),
         ("42.107.1.1", "Vodafone Idea (Vi)", ip_owner.MOBILE),
         ("13.200.139.224", "Amazon AWS", ip_owner.CLOUD),
         ("141.101.90.1", "Cloudflare", ip_owner.CDN),
-        ("57.144.159.132", "Meta (WhatsApp / Facebook / Instagram)", ip_owner.APP),
+        ("57.144.1.1", "Meta (WhatsApp / Facebook / Instagram)", ip_owner.APP),
         ("::ffff:157.49.1.1", "Reliance Jio", ip_owner.MOBILE),  # IPv4-mapped IPv6
-        ("10.172.154.72", "Private address (operator internal)", ip_owner.PRIVATE),
+        ("10.0.0.1", "Private address (operator internal)", ip_owner.PRIVATE),
     ],
 )
 def test_lookup(loaded, ip, owner, kind):

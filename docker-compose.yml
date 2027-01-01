@@ -25,6 +25,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+    image: cvs-parser-backend_api
     container_name: forensic_backend
     ports:
       - "8001:8001"
@@ -40,8 +41,38 @@ services:
     volumes:
       # Offline IP owner database (operator / ISP / cloud of an IP): see ip_data/README.md
       - ./ip_data:/app/ip_data:ro
+      # Uploaded files, until the import worker has read them
+      - import_files:/data/imports
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # Healthy once the database migrations have run: the worker needs the tables
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+    networks:
+      - forensic_network
+    restart: always
+
+  # ---------------------------------------------------------------------------
+  # 2b. IMPORT WORKER: reads uploaded files into ClickHouse, one at a time
+  # ---------------------------------------------------------------------------
+  import_worker:
+    image: cvs-parser-backend_api
+    pull_policy: never
+    container_name: forensic_import_worker
+    command: ["python", "-m", "app.worker"]
+    environment:
+      - CLICKHOUSE_HOST=clickhouse_db
+      - POSTGRES_HOST=postgres_db
+    depends_on:
+      backend_api:
+        condition: service_healthy
+    volumes:
+      - import_files:/data/imports
+    # An import needs about 1 GB at most, whatever the file size
+    mem_limit: 2g
     networks:
       - forensic_network
     restart: always
@@ -125,6 +156,7 @@ services:
 volumes:
   postgres_data:
   clickhouse_data:
+  import_files:
   # ollama_data:
 
 networks:

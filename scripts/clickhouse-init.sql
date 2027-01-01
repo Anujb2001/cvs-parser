@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS forensic_logs.cdr_records (
     location_source LowCardinality(String) DEFAULT '', -- FILE | TOWER_DB | '' (not found yet)
     -- Identifies a record within a case; re-imported duplicates are skipped.
     -- Keep in step with RECORD_KEY_COLUMNS in backend/app/core/schema.py.
-    record_hash UInt64 MATERIALIZED cityHash64(tuple(case_id, source_type, operator, caller_id, receiver_id, call_timestamp, duration, call_type, imei, imsi, cell_id, first_cgi, last_cgi, circle))
+    record_hash UInt64 MATERIALIZED cityHash64(tuple(case_id, source_type, operator, caller_id, receiver_id, call_timestamp, duration, call_type, imei, imsi, cell_id, first_cgi, last_cgi, circle)),
+    import_id String DEFAULT ''                          -- import job that stored the record
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(call_timestamp)
 PRIMARY KEY (case_id, caller_id, imei, call_timestamp)
@@ -62,15 +63,17 @@ CREATE TABLE IF NOT EXISTS forensic_logs.ipdr_records (
     location_source LowCardinality(String) DEFAULT '', -- FILE | TOWER_DB | '' (not found yet)
     -- Identifies a record within a case; re-imported duplicates are skipped.
     -- Keep in step with RECORD_KEY_COLUMNS in backend/app/core/schema.py.
-    record_hash UInt64 MATERIALIZED cityHash64(tuple(case_id, source_type, operator, msisdn, private_ip, public_ip, public_ip_v6, public_port, dest_ip, dest_ip_v6, dest_port, session_start, session_end, upload_bytes, download_bytes, imei, imsi, cell_id)),
-    -- Not part of record_hash (see IPDR_EXTRA_COLUMNS in backend/app/core/schema.py)
+    record_hash UInt64 MATERIALIZED cityHash64(tuple(case_id, source_type, operator, msisdn, private_ip, public_ip, public_ip_v6, public_port, dest_ip, dest_ip_v6, dest_port, session_start, session_end, upload_bytes, download_bytes, imei, imsi, cell_id, event_time, source_port)),
+    -- See IPDR_EXTRA_COLUMNS in backend/app/core/schema.py
     event_time DateTime('Asia/Kolkata') DEFAULT session_start, -- time of this connection (Airtel Event_Start_Time, Jio TIME1)
     last_cell_id String DEFAULT '',                      -- cell at the end of the session (Jio)
     network_type LowCardinality(String) DEFAULT '',      -- 2G / 4G / 5G
     roaming_circle LowCardinality(String) DEFAULT '',
     apn LowCardinality(String) DEFAULT '',               -- e.g. airtelgprs.com, airteliot.com, jionet
     pdp_ipv4 String DEFAULT '',                          -- addresses assigned to the phone for the session (VI)
-    pdp_ipv6 String DEFAULT ''
+    pdp_ipv6 String DEFAULT '',
+    source_port UInt16 DEFAULT 0,                        -- port the phone used (public_port: after NAT)
+    import_id String DEFAULT ''                          -- import job that stored the record
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(session_start)
 PRIMARY KEY (case_id, dest_ip, session_start)
@@ -83,8 +86,8 @@ CREATE TABLE IF NOT EXISTS forensic_logs.gprs_records (
     msisdn String,
     
     -- IP Allocation (IPv4 & IPv6 Dual-Stack)
-    ipv4 Nullable(IPv4),             -- Local IPv4 (e.g., 100.81.113.225)
-    ipv6 Nullable(IPv6),             -- Local IPv6 (e.g., 2401:4900:5f13:1026::)
+    ipv4 Nullable(IPv4),             -- Local IPv4 (e.g., 100.64.0.1)
+    ipv6 Nullable(IPv6),             -- Local IPv6 (e.g., 2001:db8::1)
     translated_ip Nullable(IPv4),    -- CGNAT Public IPv4
     translated_port UInt16,          -- NAT Public Port
     destination_ip Nullable(IPv4),   -- External Target IPv4
@@ -112,7 +115,8 @@ CREATE TABLE IF NOT EXISTS forensic_logs.gprs_records (
     location_source LowCardinality(String) DEFAULT '', -- FILE | TOWER_DB | '' (not found yet)
     -- Identifies a record within a case; re-imported duplicates are skipped.
     -- Keep in step with RECORD_KEY_COLUMNS in backend/app/core/schema.py.
-    record_hash UInt64 MATERIALIZED cityHash64(tuple(case_id, source_type, operator, msisdn, ipv4, ipv6, translated_ip, translated_port, destination_ip, destination_port, session_start, session_end, download_bytes, upload_bytes, total_bytes, imei, imsi, cgi, roaming_circle, network_type))
+    record_hash UInt64 MATERIALIZED cityHash64(tuple(case_id, source_type, operator, msisdn, ipv4, ipv6, translated_ip, translated_port, destination_ip, destination_port, session_start, session_end, download_bytes, upload_bytes, total_bytes, imei, imsi, cgi, roaming_circle, network_type)),
+    import_id String DEFAULT ''                          -- import job that stored the record
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(session_start)
 PRIMARY KEY (case_id, msisdn, session_start)

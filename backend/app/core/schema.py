@@ -7,6 +7,7 @@ once the database is up to date. Keep this file and clickhouse-init.sql in step.
 """
 
 import logging
+import re
 
 from app.core.config import settings
 from app.core.database import get_clickhouse_client
@@ -49,7 +50,7 @@ RECORD_KEY_COLUMNS = {
         "case_id", "source_type", "operator", "msisdn", "private_ip", "public_ip",
         "public_ip_v6", "public_port", "dest_ip", "dest_ip_v6", "dest_port",
         "session_start", "session_end", "upload_bytes", "download_bytes",
-        "imei", "imsi", "cell_id",
+        "imei", "imsi", "cell_id", "event_time", "source_port",
     ],
     "gprs_records": [
         "case_id", "source_type", "operator", "msisdn", "ipv4", "ipv6",
@@ -60,8 +61,7 @@ RECORD_KEY_COLUMNS = {
 }
 
 
-# IPDR columns added after the first release. Not part of RECORD_KEY_COLUMNS,
-# so records stored before they existed are still recognised as duplicates.
+# IPDR columns added after the first release.
 #   event_time:   time of this connection (Airtel Event_Start_Time, Jio TIME1).
 #                 session_start/end are the data session's (Airtel) or the IP
 #                 allocation's (Jio) times, up to 2 h away. Defaults to
@@ -69,6 +69,7 @@ RECORD_KEY_COLUMNS = {
 #   last_cell_id: cell at the end of the session (Jio)
 #   pdp_ipv4/v6:  addresses assigned to the phone for the session (VI), as
 #                 opposed to private_ip / public_ip_v6, the ones the connection used
+#   source_port:  port the phone used (public_port is the one after NAT)
 IPDR_EXTRA_COLUMNS = [
     ("event_time", "event_time DateTime('Asia/Kolkata') DEFAULT session_start"),
     ("last_cell_id", "last_cell_id String DEFAULT ''"),
@@ -77,7 +78,15 @@ IPDR_EXTRA_COLUMNS = [
     ("apn", "apn LowCardinality(String) DEFAULT ''"),
     ("pdp_ipv4", "pdp_ipv4 String DEFAULT ''"),
     ("pdp_ipv6", "pdp_ipv6 String DEFAULT ''"),
+    ("source_port", "source_port UInt16 DEFAULT 0"),
 ]
+
+# The import job that stored the record (Postgres import_jobs.job_id). Lets a
+# failed or cancelled import be removed completely.
+# '' marks records stored before import jobs existed. Their IPDR record_hash
+# left out event_time, so it cannot be compared with today's: see
+# legacy_ipdr_count().
+IMPORT_ID_COLUMN = "import_id String DEFAULT ''"
 
 
 def record_hash_column(table: str) -> str:
@@ -122,7 +131,8 @@ CREATE_IPDR_TABLE = f"""
         longitude Nullable(Float64),
         location_source LowCardinality(String) DEFAULT '',
         {record_hash_column("ipdr_records")},
-        {", ".join(definition for _, definition in IPDR_EXTRA_COLUMNS)}
+        {", ".join(definition for _, definition in IPDR_EXTRA_COLUMNS)},
+        {IMPORT_ID_COLUMN}
     ) ENGINE = MergeTree()
     PARTITION BY toYYYYMM(session_start)
     PRIMARY KEY (case_id, dest_ip, session_start)
@@ -190,6 +200,27 @@ def _create_query(client, table: str) -> str:
     return rows[0][0] if rows else ""
 
 
+def _hash_is_outdated(client, table: str) -> bool:
+    """The stored record_hash expression lacks a column of RECORD_KEY_COLUMNS."""
+    rows = client.query(
+        "SELECT default_expression FROM system.columns "
+        "WHERE database = {db:String} AND table = {t:String} AND name = 'record_hash'",
+        parameters={"db": DB, "t": table},
+    ).result_rows
+    used = set(re.findall(r"\w+", rows[0][0])) if rows else set()
+    return not set(RECORD_KEY_COLUMNS[table]) <= used
+
+
+def legacy_ipdr_count(client, case_id: str) -> int:
+    """IPDR records of the case stored before import jobs existed. Uploading
+    more IPDR next to them could store the same record twice, because their
+    record_hash was computed without the connection time."""
+    return client.query(
+        f"SELECT count() FROM {DB}.ipdr_records WHERE case_id = {{case_id:String}} AND import_id = ''",
+        parameters={"case_id": case_id},
+    ).result_rows[0][0]
+
+
 def _migrate_table(client, table: str, source_type_after: str) -> None:
     columns = _columns(client, table)
     if not columns:
@@ -214,12 +245,6 @@ def _migrate_table(client, table: str, source_type_after: str) -> None:
             client.command(f"ALTER TABLE {DB}.{table} ADD COLUMN {definition}")
             logger.info("%s: added %s", table, name)
 
-    if "record_hash" not in columns:
-        client.command(f"ALTER TABLE {DB}.{table} ADD COLUMN {record_hash_column(table)}")
-        # Store it for existing rows, so duplicate checks don't recompute it
-        client.command(f"ALTER TABLE {DB}.{table} MATERIALIZE COLUMN record_hash")
-        logger.info("%s: added record_hash", table)
-
     if table == "ipdr_records":
         for name, definition in IPDR_EXTRA_COLUMNS:
             if name not in columns:
@@ -228,6 +253,20 @@ def _migrate_table(client, table: str, source_type_after: str) -> None:
         if "event_time" not in columns:
             # Store session_start for existing rows (their best available time)
             client.command(f"ALTER TABLE {DB}.{table} MATERIALIZE COLUMN event_time")
+
+    if "import_id" not in columns:
+        client.command(f"ALTER TABLE {DB}.{table} ADD COLUMN {IMPORT_ID_COLUMN}")
+        logger.info("%s: added import_id", table)
+
+    if "record_hash" not in columns:
+        client.command(f"ALTER TABLE {DB}.{table} ADD COLUMN {record_hash_column(table)}")
+        # Store it for existing rows, so duplicate checks don't recompute it
+        client.command(f"ALTER TABLE {DB}.{table} MATERIALIZE COLUMN record_hash")
+        logger.info("%s: added record_hash", table)
+    elif _hash_is_outdated(client, table):
+        # Applies to records stored from now on; existing ones keep their hash
+        client.command(f"ALTER TABLE {DB}.{table} MODIFY COLUMN {record_hash_column(table)}")
+        logger.info("%s: record_hash now covers %s", table, ", ".join(RECORD_KEY_COLUMNS[table]))
 
     if "TTL ingested_at" not in _create_query(client, table):
         client.command(f"ALTER TABLE {DB}.{table} MODIFY TTL {RETENTION_TTL}")
@@ -294,6 +333,29 @@ POSTGRES_MIGRATIONS = [
         ADD COLUMN IF NOT EXISTS first_imported_at TIMESTAMPTZ DEFAULT now(),
         ADD COLUMN IF NOT EXISTS last_imported_at TIMESTAMPTZ DEFAULT now()""",
     "CREATE INDEX IF NOT EXISTS idx_cell_towers_operator_circle ON cell_towers(operator, circle)",
+    # Distance searches in metres (area search) compare geography, not geometry
+    "CREATE INDEX IF NOT EXISTS idx_cell_towers_geog ON cell_towers USING GIST((geom::geography))",
+    # File imports, run one at a time by app/worker.py
+    """CREATE TABLE IF NOT EXISTS import_jobs (
+        job_id TEXT PRIMARY KEY,
+        case_id TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        file_type TEXT NOT NULL,
+        operator TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        size_bytes BIGINT NOT NULL,
+        file_path TEXT,
+        state TEXT NOT NULL,
+        detected JSONB,
+        rows_read BIGINT NOT NULL DEFAULT 0,
+        percent INT NOT NULL DEFAULT 0,
+        result JSONB,
+        error TEXT,
+        cancel_requested BOOLEAN NOT NULL DEFAULT false,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_import_jobs_case ON import_jobs(case_id, created_at)",
 ]
 
 

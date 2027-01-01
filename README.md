@@ -8,7 +8,7 @@ An offline, air-gapped platform for analysing telecom records received from oper
 
 The whole stack runs in Docker on a local machine (WSL 2 / Ubuntu). It needs no internet connection at runtime.
 
-> Design documents in this repo: [CLAUDE.md](CLAUDE.md) (architecture rules), [BuissnessRequirment.md](BuissnessRequirment.md) (business requirements), [SSR.md](SSR.md) (system requirements), [specs/Plateform.md](specs/Plateform.md) (feature spec), [Data files.txt](<Data files.txt >) (sample operator file layouts) and [Prompt Notes.md](<Prompt Notes.md>) (data-source notes). This README describes **what the code does today**. Where the code differs from those documents, see [Current status & known issues](#current-status--known-issues).
+> Design documents in this repo: [CLAUDE.md](CLAUDE.md) (architecture rules), [BuissnessRequirment.md](BuissnessRequirment.md) (business requirements), [SSR.md](SSR.md) (system requirements), [specs/Plateform.md](specs/Plateform.md) (feature spec) and [Prompt Notes.md](<Prompt Notes.md>) (data-source notes). This README describes **what the code does today**. Where the code differs from those documents, see [Current status & known issues](#current-status--known-issues).
 
 ---
 
@@ -25,6 +25,9 @@ The whole stack runs in Docker on a local machine (WSL 2 / Ubuntu). It needs no 
   - [5. Cell-tower master](#5-cell-tower-master-cell-id--latitudelongitude)
   - [6. Locating a number (Cell Tower Map)](#6-locating-a-number-cell-tower-map)
   - [7. IPDR calling-app analysis](#7-ipdr-calling-app-analysis)
+  - [8. Area search](#8-area-search)
+  - [9. Numbers & IMEI](#9-numbers--imei)
+  - [10. Cases](#10-cases)
 - [Backend modules](#backend-modules)
 - [Frontend modules](#frontend-modules)
 - [Data model](#data-model)
@@ -99,7 +102,10 @@ cvs-parser/
 │       │   ├── location_intent.py  # Recognises location questions in the AI query bar
 │       │   └── security.py         # sqlglot SQL sanitizer for LLM output
 │       └── api/
-│           ├── ingestion.py        # POST /ingest/upload: parse → clean → insert
+│           ├── ingestion.py        # Uploads and import jobs
+│           ├── area.py             # Towers and numbers within a radius
+│           ├── cases.py            # Cases, and the suspect numbers of a case
+│           ├── identity.py         # Number / IMEI profile, shared phones and SIMs
 │           ├── parse_input_file.py # CDR / IPDR / GPRS parsers with format auto-detection
 │           ├── agent.py            # POST /agent/query: English → SQL → results
 │           ├── analytics.py        # Tower-dump matrix and IMEI-swap queries
@@ -123,7 +129,7 @@ cvs-parser/
 │       ├── services/api.ts         # fetch() wrappers for the backend
 │       └── types/forensic.ts       # Shared TypeScript types
 │
-└── *.md / Data files.txt           # Requirements, specs, sample operator formats
+└── *.md                            # Requirements and specs
 ```
 
 ---
@@ -177,43 +183,25 @@ docker compose exec postgres_db psql -U lea_admin -d forensic_db
 
 ### 1. File ingestion pipeline
 
-Entry point: `POST /api/v1/ingest/upload` in [backend/app/api/ingestion.py](backend/app/api/ingestion.py).
+Uploading and importing are separate, so that a 2 GB file does not hold up the website:
 
 ```text
-Upload (1..N files, same type + operator + source_type)
-   │
-   ├─ for each file (independently; one bad file does not stop the others)
-   │    1. Reject empty files
-   │    2. Save to a temp file (keeping the extension)
-   │    3. Parse with the matching parser   ──► pandas DataFrame in a standard schema
-   │         CDR  → parse_cdr_to_dataset
-   │         IPDR → parse_ipdr_to_dataset
-   │         GPRS → parse_gprs_to_dataset
-   │    4. Delete the temp file
-   │    5. Convert to Polars; strip whitespace and stray quotes from every value
-   │    6. Add metadata: case_id, file_id (= original filename), source_type
-   │       (MOBILE | DUMP) and operator (always the provider chosen at upload;
-   │       files have no real provider column). ingested_at defaults to now()
-   │    7. Add any missing target columns as NULL and put columns in table order
-   │    8. Parse timestamp strings, trying these formats in order:
-   │         %Y-%m-%d %H:%M:%S%.f (what the parsers produce)
-   │         %d-%m-%Y %H:%M:%S · %d/%m/%Y %H:%M:%S · %Y-%m-%d %H:%M:%S
-   │         %d-%b-%Y %H:%M:%S · %d-%m-%y %H:%M     → otherwise "now"
-   │       (IPDR/GPRS session_end falls back to session_start)
-   │    9. Type coercion in pandas:
-   │         • duration/ports/bytes → unsigned ints (bad values → 0)
-   │         • CDR call_type → Enum8 code (map_call_type_enum)
-   │         • IP columns validated as IPv4 / IPv6 (invalid → NULL; in the
-   │           non-Nullable IPDR public_ip / dest_ip → 0.0.0.0)
-   │         • remaining text columns → str, NULL → ""
-   │   10. Fill missing latitude/longitude from the tower master (fill_locations)
-   │   11. Insert only records the case does not have yet (_insert_new_records):
-   │         load into a temporary Memory table → count rows whose record_hash
-   │         is already stored for this case_id → INSERT … SELECT the rest
-   │
-   └─ Response: overall status SUCCESS | PARTIAL, totals, per-file results
-      (HTTP 400 only if every file failed)
+Browser ── POST /ingest/jobs (file as the request body) ──► backend: streams it to the
+   │                                                        import_files volume, compares the
+   │                                                        choice with the file (file_detect.py)
+   │         NEEDS_CONFIRM when operator, type or source look wrong: nothing is imported yet
+   ▼
+import_jobs (Postgres) ──► import_worker container (python -m app.worker), one file at a time
+   1. Read the file in batches of 200,000 rows (telecom_reader.py), parse (parse_input_file.py)
+   2. Clean the types, add case / operator / source / file / import_id (importer.py)
+   3. Fill missing coordinates from the tower master
+   4. Insert into a staging table sorted by the record's fingerprint
+   5. Copy what the case does not have yet into the record table; drop the staging table
 ```
+
+States: `NEEDS_CONFIRM`, `WAITING`, `READING`, `SAVING`, `DONE`, `FAILED` (can be tried again; the file is kept 3 days), `CANCELLED`. Nothing of a failed or cancelled file stays in the record tables. If the worker is stopped in the middle, it removes the half import and starts it again. A 2 GB IPDR CSV (7 million rows) took 9 minutes and under 1 GB of memory on an 8 GB laptop. Excel files are read whole: use CSV for very large files.
+
+An import warns when a whole column is empty, e.g. *No row has a public IP address*.
 
 #### Duplicate records
 
@@ -222,7 +210,8 @@ Uploading the same file twice, or two files that overlap, does not store a recor
 - Records already stored are kept as they are; they are not updated.
 - The same file in a **different case** is imported in full.
 - The same call in a **tower dump** and in the **suspect's own CDR** is stored once for each, because `source_type` is part of the fingerprint.
-- Identical rows **inside one file** are all kept, because operators sometimes repeat a row. Only rows already in the database are skipped.
+- Identical rows **inside one file** are stored once and counted in `repeats_in_file`. Airtel, Vi and Jio IPDR connections differ in their own time and ports, so they are not affected. Jio CDR files repeat the parts of one company SMS as identical rows.
+- IPDR records imported **before** the connection time and source port were stored have another fingerprint. A case with such records refuses new IPDR files (409) until they are deleted in the upload window, or have expired.
 - Applies to CDR, IPDR and GPRS.
 
 | `file_type` | Parser | Target table | Main timestamp |
@@ -230,10 +219,6 @@ Uploading the same file twice, or two files that overlap, does not store a recor
 | `CDR` | `parse_cdr_to_dataset` | `forensic_logs.cdr_records` | `call_timestamp` |
 | `IPDR` | `parse_ipdr_to_dataset` | `forensic_logs.ipdr_records` | `session_start` |
 | `GPRS` | `parse_gprs_to_dataset` | `forensic_logs.gprs_records` | `session_start` |
-
-Helper functions in `ingestion.py`:
-- `sanitize_ipv4` / `sanitize_ipv6`: return the address if it is a valid IP of that version, otherwise `None`. Placeholders such as `0.0.0.0`, `nan` and `null` count as missing.
-- `map_call_type_enum`: maps free-text call types (e.g. `MOC`, `MTC`, `SMO`, `SMT`, `INCOMING`, `GPRS`) to the ClickHouse `Enum8` codes: 1 `VOICE_IN`, 2 `VOICE_OUT`, 3 `SMS_IN`, 4 `SMS_OUT`, 5 `DATA`, 6 `ROAMING`.
 
 ### 2. Parsers (format auto-detection)
 
@@ -258,7 +243,7 @@ Helper functions in `ingestion.py`:
    - **Dates** are read by `parse_datetime()`, which tries explicit layouts: year-first ones (Jio: `2026/07/08`, `2025-04-01`) and day-first ones (`06/06/2026`, `07-Jul-2026`). Never use `pd.to_datetime(..., dayfirst=True)` on operator dates. It reads year-first dates as year-*day*-month, swapping day and month whenever the day is 12 or less, and it guesses one layout from the column's first value only.
 5. **Return** a DataFrame with exactly the columns that ingestion expects.
 
-The sample layouts the parsers were built against (VI IPDR, Airtel IPDR, …) are in [Data files.txt](<Data files.txt >). **To support a new operator format**, usually you only need to add its column-name spellings to the relevant `column_mappings` dictionary, and possibly a header keyword or a banner/footer phrase.
+Operator sample files hold real subscribers' records: keep them in `sampledata/` (git-ignored) and never commit them. The tests show each operator's layout with made-up rows. **To support a new operator format**, usually you only need to add its column-name spellings to the relevant `column_mappings` dictionary, and possibly a header keyword or a banner/footer phrase.
 
 ### 3. AI agent (Text-to-SQL)
 
@@ -295,8 +280,8 @@ The **SQL guard** in [backend/app/core/security.py](backend/app/core/security.py
 
 [backend/app/api/analytics.py](backend/app/api/analytics.py) has hand-written, parameterised ClickHouse queries for common investigation patterns:
 
-- **Tower-dump matrix** (`POST /analytics/matrix`): finds mobile numbers seen on **every** one of the given cell IDs within a time window. Use it to find who was present at several incident locations. It searches `source_type = 'DUMP'` rows of all three tables (CDR `cell_id`, IPDR `cell_id`, GPRS `cgi`), comparing cell IDs case-insensitively.
-- **IMEI swap** (`GET /analytics/imei-swap/{imei}`): lists every SIM (MSISDN/IMSI/operator) used in one handset, with first/last seen times and call counts from the CDRs.
+- **Tower-dump matrix** (`POST /analytics/matrix`): finds mobile numbers seen on **every** one of the given cell IDs (or on at least `min_towers` of them) within a time window. Use it to find who was present at several incident locations. It searches `source_type = 'DUMP'` rows of all three tables (CDR `cell_id`, IPDR `cell_id`, GPRS `cgi`), comparing cell IDs case-insensitively.
+- **IMEI swap** (`GET /analytics/imei-swap/{imei}`): lists every SIM (MSISDN/IMSI/operator) used in one handset, with first/last seen times and counts, from CDR, IPDR and GPRS.
 
 All values are passed as ClickHouse query parameters (`{name:Type}`), never by string concatenation.
 
@@ -390,6 +375,27 @@ Limits:
 
 The data comes from the offline IPtoASN database in `ip_data/` (public domain; install and update it as described in [ip_data/README.md](ip_data/README.md)). On startup the backend loads it in the background, in about a minute when the file or the name list has changed. It goes into the `ip_owners` table and the `ip_owner_dict` dictionary (`IP_TRIE`, about 1 million address blocks, 150 MB). Readable names for common networks are in `KNOWN_ASNS` in [ip_owner.py](backend/app/core/ip_owner.py). The owner is the network, not its customer: "Amazon AWS" alone does not say which app.
 
+**IP address questions** (bottom of the same tab):
+- *Which number had this IP address?* needs address, port and time. Only a public IPv6 address, or a public IPv4 address **with** its port, that fits one number is shown as certain. Everything else is a list of candidates.
+- *The other party of direct calls*: when two phones talk directly, the destination is the other person's address. It is matched with the numbers of the case; the rest becomes a request list (owner, IP, port, time) for the operators, as CSV.
+- *Cloudflare relay*: several apps use 141.101.90.x, so the address alone does not prove Signal. The list shows which apps the number used within 10 minutes.
+
+### 8. Area search
+
+The **Area Search** tab finds the towers and phone numbers within a radius of a place, plus a buffer around it. The place is typed, clicked on the map, or taken from a cell ID or a number at a time. Filters: time, record type, source, operator, app, calls or messages, destination port. Each number shows whether it was inside or in the buffer, its IMEIs, and its apps with public IP, port and time. Records without a known location, and hidden service numbers, are counted above the list. Apps need an IPDR analysis first.
+
+A tower's location is not the phone's location: a number in the list used a tower in the area.
+
+### 9. Numbers & IMEI
+
+Everything about one or more numbers or IMEIs: tick the case's suspect numbers in the dropdown, or type others. Also: phones with several SIMs; SIMs in several phones; numbers on the same cell within some minutes; numbers on several towers. Numbers are compared without `+91` / `0`, IMEIs on their first 14 digits ([numbers.py](backend/app/core/numbers.py)). Stored values are not changed.
+
+The dropdown lists the numbers in the case's own CDR, IPDR and GPRS records ("Suspect Mobile" files). Numbers that only appear in tower or app dumps are not listed.
+
+### 10. Cases
+
+*Active Case* in the header switches the whole screen to another case, or adds a new one. Cases that only exist through their uploaded files are listed too. The last case is remembered in the browser. Two case numbers that differ only in capital letters are refused.
+
 ---
 
 ## Backend modules
@@ -398,13 +404,18 @@ The data comes from the offline IPtoASN database in `ip_data/` (public domain; i
 |---|---|
 | [app/main.py](backend/app/main.py) | Creates the FastAPI app. On startup (lifespan) it opens the Postgres pool. Enables CORS for all origins. Mounts the routers under `/api/v1/ingest`, `/api/v1/analytics` and `/api/v1/agent`. Exposes `GET /health`. |
 | [app/core/config.py](backend/app/core/config.py) | `Settings` class (pydantic-settings). Each field can be overridden by an environment variable of the same name. |
-| [app/core/database.py](backend/app/core/database.py) | `get_clickhouse_client()` creates a new `clickhouse-connect` HTTP client on each call. `init_postgres_pool()` and `get_postgres_conn()` manage an asyncpg pool (2–10 connections). No endpoint uses Postgres yet. |
+| [app/core/database.py](backend/app/core/database.py) | `get_clickhouse_client()` creates a new `clickhouse-connect` HTTP client on each call. `init_postgres_pool()` and `get_postgres_conn()` manage an asyncpg pool (2–10 connections). |
 | [app/api/towers.py](backend/app/api/towers.py) | Cell-tower master endpoints: import (parse, upsert into Postgres, reload the dictionary, locate records), summary, lookup. |
 | [app/api/parse_tower_file.py](backend/app/api/parse_tower_file.py) | `parse_tower_file(path)`: reads a tower file and repairs damaged rows. |
 | [app/core/tower_locations.py](backend/app/core/tower_locations.py) | `fill_locations()` at upload and `update_record_locations()` after a tower import. |
 | [app/core/schema.py](backend/app/core/schema.py) | `apply_postgres_migrations()` (new `cell_towers` columns) and `apply_clickhouse_migrations()`, run on startup. Each step checks the live schema first (creates `ipdr_records` if missing, adds `source_type` and `ingested_at`, moves the TTL to `ingested_at`, adds the location columns and `record_hash`, (re)creates the tower dictionary), so it runs only once per volume. |
 | [app/core/security.py](backend/app/core/security.py) | `sanitize_and_validate_sql(raw_sql)` returns `(is_valid, sanitized_sql, error)`. |
-| [app/api/ingestion.py](backend/app/api/ingestion.py) | Upload endpoint and the per-file `_ingest_file()` pipeline described above. |
+| [app/api/ingestion.py](backend/app/api/ingestion.py) | Receives files and queues them: create, list, confirm, retry and cancel jobs; old IPDR records of a case; `/upload` for scripts. |
+| [app/worker.py](backend/app/worker.py), [app/core/import_jobs.py](backend/app/core/import_jobs.py), [app/core/importer.py](backend/app/core/importer.py) | The import worker, its queue in Postgres, and the import of one file. |
+| [app/core/telecom_reader.py](backend/app/core/telecom_reader.py), [app/core/file_detect.py](backend/app/core/file_detect.py) | Reads operator files in batches; recognises operator, type and source of a file. |
+| [app/core/records.py](backend/app/core/records.py) | One SQL view over CDR, IPDR and GPRS, used by all searches. |
+| [app/api/area.py](backend/app/api/area.py), [app/api/identity.py](backend/app/api/identity.py) | Area search; number and IMEI searches. |
+| [app/api/cases.py](backend/app/api/cases.py) | List and add cases; suspect numbers of a case. |
 | [app/api/parse_input_file.py](backend/app/api/parse_input_file.py) | `parse_cdr_to_dataset`, `parse_ipdr_to_dataset`, `parse_gprs_to_dataset`. |
 | [app/api/agent.py](backend/app/api/agent.py) | LLM system prompt, Ollama call, SQL extraction, guard, execution. |
 | [app/api/analytics.py](backend/app/api/analytics.py) | Matrix and IMEI-swap queries. |
@@ -426,15 +437,19 @@ React 18 + TypeScript + Vite + Tailwind CSS, with `lucide-react` icons. Leaflet 
 | File | Responsibility |
 |---|---|
 | [src/main.tsx](frontend/src/main.tsx) | Mounts `<App />` into `#root`. |
-| [src/App.tsx](frontend/src/App.tsx) | The single main screen: <br>• **Header**: editable *Active Case* ID (default `CR-DELHI-2026-0089`) and the *Upload Telecom Logs* button.<br>• **AI query bar**: sends the prompt to `/agent/query` and shows the sanitised SQL that ran.<br>• **Tabs**: *Data Grid* (a table of the query result), *Link Network Graph* (placeholder) and *Cell Tower Map* (`LocationPanel`). Location answers from the query bar open the map. |
+| [src/App.tsx](frontend/src/App.tsx) | The single main screen: <br>• **Header**: *Active Case* dropdown (`CaseSelector`) and the *Upload Telecom Logs* button.<br>• **AI query bar**: sends the prompt to `/agent/query` and shows the sanitised SQL that ran.<br>• **Tabs**: *Data Grid* (a table of the query result), *Link Network Graph* (placeholder) and *Cell Tower Map* (`LocationPanel`). Location answers from the query bar open the map. |
 | [src/components/DataGrid.tsx](frontend/src/components/DataGrid.tsx) | Data Grid tab. Fixed height with both scrollbars always visible, a sticky header and pinned row numbers. Only the rows in view are rendered (`@tanstack/react-virtual`). Columns are sized from their contents and can be resized by dragging the header edge. Infinite scroll: the next page is fetched from `/agent/results/{query_id}` about 300 rows before the end of what is loaded. Loaded pages are kept, so scrolling back does not refetch. |
 | [src/components/LocationPanel.tsx](frontend/src/components/LocationPanel.tsx) | Cell Tower Map tab: number/date search, summary cards (records, towers, last location, night stay, day location), the six views and their side lists, unlocated-cell warning. Also plots any AI query result that has latitude/longitude columns. |
 | [src/components/DestinationOwners.tsx](frontend/src/components/DestinationOwners.tsx) | *Destinations by owner* in the IPDR Apps tab: all IPDR records of the case per owning network (filter by type), the single-IP lookup, and which IP owner database is loaded. |
 | [src/components/IpdrAnalysisPanel.tsx](frontend/src/components/IpdrAnalysisPanel.tsx) | IPDR Apps tab: *Analyse IPDR* button, out-of-date warning, totals, Calls / Messaging / All filter, per-app and per-number tables (click to filter the records grid), and the list of recognition rules. |
 | [src/components/LocationMap.tsx](frontend/src/components/LocationMap.tsx) | Leaflet map on offline tiles (`VITE_TILE_URL`, default `/tiles/{z}/{x}/{y}.png`). Popups are built from text nodes, never HTML. |
 | [src/components/TowerImportModal.tsx](frontend/src/components/TowerImportModal.tsx) | **Cell Tower Master** dialog (header button, not tied to the active case): import tower files with per-file results (new / updated / moved / status changed / rejected, records given a location), towers per provider and circle, and a CGI lookup. |
-| [src/components/FileUploadModal.tsx](frontend/src/components/FileUploadModal.tsx) | Upload dialog. Pick the data source (Suspect Mobile / Tower Dump), the operator (Airtel / Jio / VI) and the category (CDR / IPDR / GPRS), then select or drag in **multiple** `.csv`/`.xlsx`/`.txt` files. Files are sent one per request in sequence, with per-file progress and errors. The dialog **stays open** after an upload: each file shows how many records were imported, how many duplicates were ignored, how many have a location and what it was imported as, with totals in a message below. **Upload** sends only files not yet done (new or failed); **Clear list** empties the list. Close it with ✕. |
-| [src/services/api.ts](frontend/src/services/api.ts) | `uploadTelecomFile(caseId, fileType, operator, sourceType, files[])` and `queryLocalAgent(caseId, prompt)`. Base URL is `http://localhost:8001/api/v1`. |
+| [src/components/FileUploadModal.tsx](frontend/src/components/FileUploadModal.tsx) | Upload window: data source (Suspect Mobile / Tower Dump / App Dump), operator, file type, files. Shows the case's imports with progress, questions, counts and warnings. It can be closed while files are sent and imported. |
+| [src/components/AreaSearchPanel.tsx](frontend/src/components/AreaSearchPanel.tsx), [SearchFilters.tsx](frontend/src/components/SearchFilters.tsx) | Area Search tab and its filters. |
+| [src/components/IdentityPanel.tsx](frontend/src/components/IdentityPanel.tsx) | Numbers & IMEI tab. |
+| [src/components/CaseSelector.tsx](frontend/src/components/CaseSelector.tsx), [SuspectPicker.tsx](frontend/src/components/SuspectPicker.tsx) | Case dropdown in the header; tick-box dropdown of suspect numbers. |
+| [src/components/IpInvestigation.tsx](frontend/src/components/IpInvestigation.tsx) | IP address questions in the IPDR Apps tab. |
+| [src/services/api.ts](frontend/src/services/api.ts) | Typed functions for all endpoints. Base URL is `http://localhost:8001/api/v1`. |
 | [src/types/forensic.ts](frontend/src/types/forensic.ts) | `OperatorType`, `FileCategory`, `UploadResponse`, `UploadFileResult`, `AgentQueryResult`, `ForensicRecord`. |
 | [nginx.conf](frontend/nginx.conf) | Sends unknown paths to `index.html` (SPA routing) and proxies `/api/` to `backend_api:8001`. |
 | [vite.config.ts](frontend/vite.config.ts) | Dev server on port 3000, proxying `/api` to `localhost:8001`. |
@@ -456,7 +471,7 @@ All tables use `MergeTree` and are partitioned by month (`toYYYYMM`) of their ma
 | `gprs_records` | msisdn, ipv4, ipv6, translated_ip/port, destination_ip/port, session_start/end, download/upload/total_bytes, imei, imsi, cgi, roaming_circle, network_type | `(case_id, msisdn, session_start, imei)` |
 | `tower_dump_records` | *legacy, no longer written to:* tower dumps now go to the three tables above | `(case_id, cell_id, connection_time, msisdn)` |
 
-The three record tables also have `case_id`, `operator` (`AIRTEL` / `JIO` / `VI`), `source_type` (`MOBILE` / `DUMP`), `file_id` (the source filename) and `ingested_at` (upload time) for traceability, plus `latitude`, `longitude` and `location_source` for the record's cell (see [Cell-tower master](#5-cell-tower-master-cell-id--latitudelongitude)).
+The three record tables also have `case_id`, `operator` (`AIRTEL` / `JIO` / `VI`), `source_type` (`MOBILE` / `DUMP` / `APPDUMP`), `file_id` (the source filename) and `ingested_at` (upload time) for traceability, plus `latitude`, `longitude` and `location_source` for the record's cell (see [Cell-tower master](#5-cell-tower-master-cell-id--latitudelongitude)).
 
 `forensic_logs.cell_towers_dict` is a ClickHouse dictionary over the Postgres `cell_towers` table (CGI → latitude, longitude). The backend creates it on startup because it needs the Postgres credentials, and reloads it after each tower import.
 
@@ -480,14 +495,34 @@ Only `cell_towers` is used so far. Its new columns reach existing volumes throug
 
 Base path: `/api/v1`. Full interactive docs are at `/docs` while the backend is running.
 
+### Import jobs (used by the website)
+
+| Endpoint | |
+|---|---|
+| `POST /ingest/jobs?case_id&filename&file_type&operator&source_type` | The file is the request body. Returns the job |
+| `GET /ingest/jobs?case_id` | Jobs of a case with progress and results |
+| `POST /ingest/jobs/{id}/confirm`, `/retry`, `/cancel` | `confirm` takes operator, file_type and source_type |
+| `GET` / `DELETE /ingest/legacy?case_id` | IPDR records of an older version; deleting needs `expected_records` |
+
+### Cases
+
+`GET /cases`, `POST /cases` (`case_id`, optional `title`), `GET /cases/suspects?case_id`.
+
+### Searches
+
+`POST /area/centre`, `/area/towers`, `/area/numbers`, `/area/events`; `GET /area/filter-options`, `/identity/profile` (`value` can be repeated), `/identity/shared-imeis`, `/identity/shared-numbers`, `/ipdr/resolve`, `/ipdr/counterparts`, `/ipdr/relay-evidence`; `POST /locations/common`. Fields: see `/docs`.
+
 ### `POST /ingest/upload` (multipart/form-data)
+
+For scripts: waits until the files are imported, and does not check for a wrong operator.
+
 
 | Field | Required | Notes |
 |---|---|---|
 | `case_id` | yes | Case to attach the records to |
 | `file_type` | yes | `CDR`, `IPDR` or `GPRS` (case-insensitive) |
 | `operator` | no | Default `UNKNOWN`. Stored as the provider of every record (`AIRTEL`, `JIO`, `VI`) |
-| `source_type` | no | `MOBILE` (default, suspect number) or `DUMP` (tower dump) |
+| `source_type` | no | `MOBILE` (default, suspect number), `DUMP` (tower dump) or `APPDUMP` (all numbers that contacted one app IP) |
 | `files` | yes* | One or more files (repeat the field) |
 | `file` | yes* | Older single-file field, still accepted |
 
@@ -659,10 +694,10 @@ cd frontend && npx tsc --noEmit && npm run build
 The design documents describe the finished platform. These items are where the code differs today, or are bugs worth knowing about:
 
 **Bugs**
-- **`caller_id` means different things per operator.** Airtel and VI CDRs put the target (the number the report is about) in `caller_id`, whatever the call direction. Jio puts the calling party there, so for incoming Jio calls the target is in `receiver_id`. The tower-dump matrix reads `caller_id`, so it can miss Jio numbers that only received calls.
-- **Phone numbers are not normalised.** The same number can appear as `9896846104`, `919896846104` or `09718268559`, depending on operator and file type.
-- **Cell IDs are matched to the tower master exactly (ignoring case), with no format conversion.** Jio IPDR files give 15-character cell IDs (`40585810b054000`), while Jio CDRs and the Jio tower file use 13 (`4058580174015`). Whether they can be mapped is unverified: it needs a tower file for the same circle. Airtel uses `404-10-202-44878`, and no Airtel or VI tower file has been tested yet.
-- **Large IPDR files are slow.** A 59,000-row VI IPDR file took 1–4 minutes in testing, because the parsers loop over rows in Python (`iterrows`, per-row `.at`).
+- **`caller_id` means different things per operator.** Airtel and VI CDRs put the target in `caller_id`, whatever the call direction; for incoming Jio calls it is in `receiver_id`. The searches handle this (`CDR_SUBJECT` in records.py); SQL written by the AI agent may not.
+- **Phone numbers are stored as the operator wrote them.** The searches compare the clean form (numbers.py); SQL written by the AI agent may miss a spelling.
+- **Cell IDs are matched to the tower master exactly (ignoring case), with no format conversion.** Jio IPDR files give 15-character cell IDs (`405858000000001`), while Jio CDRs and the Jio tower file use 13 (`4058580000001`). Whether they can be mapped is unverified: it needs a tower file for the same circle. Airtel uses `404-10-100-1001`; its Delhi and Haryana tower files import. No VI tower file has been tested yet.
+- **Searches over one very large case take seconds.** With 7 million records in one case on a laptop: area search about 10 s, phones with several SIMs about 15 s.
 - Older installs may still have an empty table named `forensic_logsipdr_records` (from an old typo in the init script). It is unused and safe to drop.
 - **Ollama env var name.** `docker-compose.yml` sets `OLLAMA_BASE_URL`, but the code reads `OLLAMA_HOST`. It works only because the default value happens to be the same.
 
@@ -678,4 +713,3 @@ The design documents describe the finished platform. These items are where the c
 - Database and backend ports are published to the host, and the network is not `internal: true`.
 - ClickHouse uses the `:latest` image instead of the pinned `24.3-alpine`.
 - The frontend calls `http://localhost:8001` directly instead of the nginx `/api/` proxy, so it only works when the browser runs on the same machine as the backend.
-- Ingestion parsing is CPU-bound but runs inside an `async` endpoint, so a large upload blocks other API requests until it finishes.
